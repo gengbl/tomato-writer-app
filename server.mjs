@@ -950,6 +950,159 @@ async function fetchAllChapters(bookId) {
   return out;
 }
 
+// 章节正文：GET /api/author/edit_article/v0/（番茄前端 Publish chunk 的 GET_EDIT_ARTICLE，实测 code=0）。
+// data.content 是 HTML（每段一个 <p>，首段通常就是「第N章 标题」行），存盘前转纯文本段落。
+async function fetchChapterContent(bookId, itemId) {
+  const data = await apiGet("/api/author/edit_article/v0/", { book_id: bookId, item_id: itemId, from_source: 1 });
+  return {
+    title: String(data?.title ?? "").trim(),
+    content: String(data?.content ?? ""),
+  };
+}
+
+// 正文 HTML → 段落数组：换行标签转 \n，块元素收尾记段落边界，其余标签剥掉，最后还原 HTML 实体
+function htmlToParas(html) {
+  let s = String(html ?? "");
+  s = s.replace(/<\s*br\s*\/?\s*>/gi, "\n");
+  s = s.replace(/<\/\s*(?:p|div|h[1-6]|li|ul|ol|blockquote)\s*>/gi, "\u0000");
+  s = s.replace(/<[^>]*>/g, "");
+  const decode = (x) =>
+    x
+      .replace(/&nbsp;/g, " ")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&amp;/g, "&"); // &amp; 最后处理，避免把已还原的真 <>& 再解一遍
+  return s
+    .split("\u0000")
+    .map((p) => decode(p).trim())
+    .filter((p) => p);
+}
+
+// 文件名安全化（Windows/类 Unix 通用）：去掉非法字符与控制符，限长
+function safeFileName(name, fallback = "章节") {
+  const s = String(name ?? "")
+    .replace(/[<>:"/\\|?*[\u0000-\u001f]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[. ]+$/, "");
+  return (s || fallback).slice(0, 120);
+}
+
+// 从章节标题解析「第N章/回」编号（下载排序用；解析不到回 NaN）
+const chapterNumOf = (title) => {
+  const m = String(title ?? "").match(/第\s*([0-9]{1,4})\s*[章回]/);
+  return m ? Number(m[1]) : NaN;
+};
+
+// ---------- .docx 生成（零依赖）：手写 store 法 zip（不压缩，文本量小无所谓）+ 最小 OOXML 三件套 ----------
+// Word/WPS 只要求 [Content_Types].xml、_rels/.rels、word/document.xml 就能打开；标题不靠 styles.xml，
+// 直接加粗+字号（w:sz 单位是半点），兼容性最好。
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+// zipStore：只支持“不压缩”条目（method 0），够用且免 zlib 打包逻辑
+function zipStore(entries) {
+  const dosTime = 0;
+  const dosDate = ((2020 - 1980) << 9) | (1 << 5) | 1; // 固定 2020-01-01，避免 0 日期被挑刺
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, "utf8");
+    const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data), "utf8");
+    const crc = crc32(data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0x0800, 6); // UTF-8 名字标志
+    lh.writeUInt16LE(0, 8); // method = store
+    lh.writeUInt16LE(dosTime, 10);
+    lh.writeUInt16LE(dosDate, 12);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(data.length, 18);
+    lh.writeUInt32LE(data.length, 22);
+    lh.writeUInt16LE(name.length, 26);
+    locals.push(lh, name, data);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(0x0800, 8);
+    ch.writeUInt16LE(0, 10);
+    ch.writeUInt16LE(dosTime, 12);
+    ch.writeUInt16LE(dosDate, 14);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(data.length, 20);
+    ch.writeUInt32LE(data.length, 24);
+    ch.writeUInt16LE(name.length, 28);
+    ch.writeUInt32LE(offset, 42); // 本地头偏移
+    centrals.push(ch, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+// OOXML 文本转义：XML 1.0 连控制字符都不允许，必须剥掉（番茄正文偶发脏字符会直接让 Word 报“文件损坏”）
+function xmlEscape(s) {
+  return String(s)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+// blocks: [{ text, heading? }] → .docx Buffer（标题段 = 加粗 16pt）
+function textToDocx(blocks) {
+  const body = blocks
+    .map((b) => {
+      const rpr = b.heading ? '<w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>' : "";
+      return `<w:p><w:r>${rpr}<w:t xml:space="preserve">${xmlEscape(b.text)}</w:t></w:r></w:p>`;
+    })
+    .join("");
+  const doc =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+    body +
+    "</w:body></w:document>";
+  return zipStore([
+    {
+      name: "[Content_Types].xml",
+      data:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
+        '<Types xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+        "</Types>",
+    },
+    {
+      name: "_rels/.rels",
+      data:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+        "</Relationships>",
+    },
+    { name: "word/document.xml", data: doc },
+  ]);
+}
+
 // 本地卷名 → 番茄卷的对照（规则）：
 // 1) 同名直接复用；2) 没同名的本地卷按位置认领番茄里未被认领的卷，并把番茄卷**改名成本地卷名**；
 // 3) 还多出来的本地卷 → add_volume 新建（dryRun 只报告不建：番茄不允许同时存在多个无章节的空卷）
@@ -1433,6 +1586,23 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // 界面选项记忆（用户要求：AI 申报/检测方法/下载模式与格式与目录/目标书 下次启动自动回填）：
+      // 与书目录同一个 web-state.json；只收白名单键，前端启动时 GET 回填、控件 change 时 POST。
+      case "GET /api/prefs": {
+        json(res, 200, { ok: true, prefs: loadState() });
+        return;
+      }
+      case "POST /api/prefs": {
+        const body = await readBody(req);
+        const patch = {};
+        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book"]) {
+          const v = body[k];
+          if (v !== undefined && v !== null && v !== "") patch[k] = String(v);
+        }
+        json(res, 200, { ok: true, prefs: saveState(patch) });
+        return;
+      }
+
       case "POST /api/book/create": {
         const body = await readBody(req);
         // 主要角色：界面/命令行传「、」或逗号分隔的名字也行，这里统一转成番茄要用的 JSON 数组字符串
@@ -1461,7 +1631,7 @@ const server = http.createServer(async (req, res) => {
           throw e;
         }
         logApp(`[create] 成功 book_id=${data?.book_id}`);
-        json(res, 200, { book_id: String(data.book_id), data });
+        json(res, 200, { book_id: String(data.book_id), book_name: body.book_name, data });
         return;
       }
 
@@ -1597,6 +1767,133 @@ const server = http.createServer(async (req, res) => {
         // 没有卷的书（volume_list 为空）也要能列章
         if (!vols.length && !items.length) json(res, 200, await fetchChapters(bookId, ""));
         else json(res, 200, items);
+        return;
+      }
+
+      // 下载番茄端已上传章节到本地目录（上传的镜像功能）：
+      // mode=per_chapter 一章一文件 / single 全部章节存一个文件；format=md/txt/docx（**缺省 docx**，与界面默认一致）；
+      // volume_id 可选（配合界面「番茄卷过滤」只下载某卷）；limit 只取前 N 章（自检用）；stream=1 逐章回 NDJSON 进度。
+      case "POST /api/chapters/download": {
+        const body = await readBody(req);
+        const bookId = String(body.book_id || "");
+        const destRaw = String(body.dest || "").trim();
+        const mode = body.mode === "single" ? "single" : "per_chapter";
+        const format = body.format === "txt" || body.format === "md" ? body.format : "docx";
+        const ext = format;
+        const volumeId = String(body.volume_id || "");
+        const limit = Number(body.limit) > 0 ? Math.min(Number(body.limit), 100000) : 0;
+        if (!bookId) throw new TomatoApiError(-2, "缺少 book_id");
+        if (!destRaw) throw new TomatoApiError(-2, "缺少下载保存路径");
+        const dir = path.resolve(destRaw);
+        fs.mkdirSync(dir, { recursive: true });
+        const streaming = Boolean(body.stream);
+        if (streaming)
+          res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+        const emit = (o) => {
+          if (!streaming) return;
+          try {
+            res.write(JSON.stringify(o) + "\n");
+          } catch {
+            /* 客户端已断开 */
+          }
+        };
+        // 章节清单：指定卷取该卷；否则逐卷取全书。番茄 chapter_list 是**新章在前**，
+        // 按「卷顺序不变、卷内按第N章升序」重排；带不进编号的标题（番外等）保持原序垫在卷尾。
+        let items = volumeId ? await fetchChapters(bookId, volumeId) : await fetchAllChapters(bookId);
+        items = items.filter((it) => it && (it.item_id ?? it.id));
+        const groups = new Map();
+        for (const it of items) {
+          const key = String(it.volume_id ?? "");
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(it);
+        }
+        items = [];
+        for (const g of groups.values()) {
+          const numbered = [];
+          const plain = [];
+          g.forEach((it, i) => {
+            const n = chapterNumOf(it.title);
+            (Number.isFinite(n) ? numbered : plain).push({ n, i, it });
+          });
+          numbered.sort((a, b) => a.n - b.n || a.i - b.i);
+          items.push(...numbered.map((x) => x.it), ...plain.map((x) => x.it));
+        }
+        if (limit) items = items.slice(0, limit);
+        // 单文件模式的文件名用书名（book_list 查一次即可），查不到退回「全书章节」
+        let bookName = "";
+        if (mode === "single") {
+          try {
+            const bl = await apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
+            const list = Array.isArray(bl) ? bl : (bl?.book_list ?? bl?.list ?? []);
+            bookName = String(list.find((b) => String(b.book_id ?? b.id) === bookId)?.book_name ?? "");
+          } catch { /* 拿不到书名就用默认名 */ }
+        }
+        const singleName = safeFileName(bookName || "全书章节") + `.${ext}`;
+        emit({ type: "start", total: items.length, dir, mode });
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const used = new Set();
+        let count = 0;
+        let failed = 0;
+        let singleHeadWritten = false;
+        const singleBlocks = []; // docx 单文件模式：zip 不能边下边追加，攒到最后一次性写
+        for (const [i, it] of items.entries()) {
+          const itemId = String(it.item_id ?? it.id);
+          let title = String(it.title ?? "").trim();
+          let file = null;
+          let ok = false;
+          let error = null;
+          try {
+            const detail = await fetchChapterContent(bookId, itemId);
+            title = detail.title || title || `第${i + 1}章`;
+            let paras = htmlToParas(detail.content);
+            // 正文首段常常就是标题行 → 与我们要写的标题重复时去掉
+            if (paras.length && paras[0] === title) paras = paras.slice(1);
+            const text = paras.join("\n\n");
+            if (mode === "single") {
+              file = path.join(dir, singleName);
+              if (format === "docx") {
+                singleBlocks.push({ text: title, heading: true });
+                for (const p of paras) singleBlocks.push({ text: p });
+                if (!paras.length) singleBlocks.push({ text: `（空章节：${title}）` });
+              } else {
+                const header = ext === "md" ? `# ${title}\n\n` : `${title}\n\n`;
+                if (!singleHeadWritten) {
+                  if (ext === "md" && bookName) fs.writeFileSync(file, `# ${bookName}\n\n`, "utf8");
+                  else fs.writeFileSync(file, "", "utf8");
+                  singleHeadWritten = true;
+                }
+                fs.appendFileSync(file, (text ? header + text : `（空章节：${title}）`) + "\n\n\n", "utf8");
+              }
+            } else {
+              let base = safeFileName(title, `第${i + 1}章`);
+              if (used.has(base)) base = `${base}-${i + 1}`;
+              used.add(base);
+              file = path.join(dir, `${base}.${ext}`);
+              if (format === "docx") {
+                const blocks = [{ text: title, heading: true }, ...paras.map((p) => ({ text: p }))];
+                if (!paras.length) blocks.push({ text: "（空章节）" });
+                fs.writeFileSync(file, textToDocx(blocks));
+              } else {
+                // txt 也带一行标题（正文首段标题行已被去重，不补的话文件里就没有标题了）
+                fs.writeFileSync(file, (ext === "md" ? `# ${title}\n\n` : `${title}\n\n`) + (text || "（空章节）") + "\n", "utf8");
+              }
+            }
+            ok = true;
+            count++;
+            logApp(`[download] ${title} → ${file}`);
+          } catch (e) {
+            failed++;
+            error = e?.message || String(e);
+            logApp(`[download-err] ${title}（item_id=${itemId}）：${error}`);
+          }
+          emit({ type: "chap", i, total: items.length, title, ok, file: ok ? file : undefined, error: error || undefined });
+          if (i < items.length - 1) await sleep(120); // 连续几百个详情请求之间稍作间隔，别太密
+        }
+        if (mode === "single" && format === "docx" && singleBlocks.length)
+          fs.writeFileSync(path.join(dir, singleName), textToDocx(bookName ? [{ text: bookName, heading: true }, ...singleBlocks] : singleBlocks));
+        const summary = { ok: true, dir, mode, count, failed, file: mode === "single" && count ? path.join(dir, singleName) : undefined };
+        if (streaming) emit({ type: "done", ...summary });
+        else json(res, 200, summary);
         return;
       }
 

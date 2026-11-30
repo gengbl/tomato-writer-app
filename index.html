@@ -20,6 +20,8 @@
   .update-slot.bad { color: var(--err); }
   .update-slot a { color: var(--accent); }
   .update-guide { color: var(--dim); font-weight: 400; } /* 「使用说明已存到…」是补充信息，弱化配色 */
+  @keyframes update-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.15; } }
+  .update-slot.blink { animation: update-blink 1.1s ease-in-out 4; } /* 启动自动发现新版本时闪 4 次 */
   .sub { color: var(--dim); font-size: 12px; margin-bottom: 18px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
   .card h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
@@ -93,11 +95,17 @@
 <!-- ② 书籍列表 -->
 <div class="card" id="card-2" style="display:none">
   <h2><span class="no">2</span>我的书籍</h2>
-  <button id="btn-novels" class="ghost">加载书籍列表</button>
+  <div class="row" style="align-items:center;gap:8px">
+    <button id="btn-novels" class="ghost">加载书籍列表</button>
+    <span style="flex:1"></span>
+    <label style="font-size:12px">下载存储方式</label><select id="dl-mode" style="width:180px"><option value="per_chapter" selected>一章一个文件</option><option value="single">全部章节存一个文件</option></select>
+    <label style="font-size:12px">格式</label><select id="dl-format" style="width:150px"><option value="docx" selected>Word (.docx)</option><option value="md">Markdown (.md)</option><option value="txt">纯文本 (.txt)</option></select>
+  </div>
   <table id="tbl-novels" style="display:none">
-    <thead><tr><th>书名</th><th>book_id</th><th>字数</th><th>状态</th><th>操作</th></tr></thead>
+    <thead><tr><th>书名</th><th>字数</th><th>状态</th><th>操作</th></tr></thead>
     <tbody></tbody>
   </table>
+  <div class="msg" id="msg-dl"></div>
   <div class="msg" id="msg-novels"></div>
 </div>
 
@@ -341,6 +349,7 @@ async function checkUpdate(silent) {
   el.className = "update-slot";
   if (r && r.hasUpdate) {
     el.classList.add("new");
+    if (silent) el.classList.add("blink"); // 启动自动检查发现的：提示闪烁几下吸引注意（用户没主动点，可能没在看）
     el.append(`🆕 新版本 ${r.latest}（当前 ${r.current}） `);
     const a = document.createElement("a");
     a.href = r.url;
@@ -485,6 +494,29 @@ $("btn-login-cancel").onclick = async () => {
 
 // ② 书籍列表（同时同步第 4 步「目标书籍」单选列表）
 let novels = [];
+// —— 界面选项记忆（web-state.json）：AI 申报/检测方法/下载模式与格式与目录/目标书，下次启动自动回填 ——
+// var + 顶层函数：控制台自检可在页面里直接驱动（uiPrefs/loadUiPrefs 挂 window）
+var uiPrefs = {};
+function applyUiPrefs() {
+  if (uiPrefs.use_ai) $("pub-ai").value = uiPrefs.use_ai;
+  if (uiPrefs.check_type) $("pub-check").value = uiPrefs.check_type;
+  if (uiPrefs.dl_mode) $("dl-mode").value = uiPrefs.dl_mode;
+  if (uiPrefs.dl_format) $("dl-format").value = uiPrefs.dl_format;
+}
+function saveUiPref(k, v) {
+  uiPrefs[k] = v; // 本会话内即时生效（如下次下载的默认目录）
+  api("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [k]: v }) }).catch(() => {});
+}
+async function loadUiPrefs() {
+  try {
+    const r = await api("/api/prefs");
+    uiPrefs = (r && r.prefs) || {};
+  } catch { /* 拿不到就用默认值 */ }
+  applyUiPrefs();
+}
+for (const [id, key] of [["pub-ai", "use_ai"], ["pub-check", "check_type"], ["dl-mode", "dl_mode"], ["dl-format", "dl_format"], ["pub-book", "pub_book"]])
+  $(id).addEventListener("change", () => saveUiPref(key, $(id).value));
+
 async function loadNovels(showTable = true) {
   novels = await api("/api/novels");
   if (showTable) {
@@ -492,7 +524,7 @@ async function loadNovels(showTable = true) {
     tb.innerHTML = "";
     for (const b of novels) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${b.book_name ?? ""}</td><td><code>${b.book_id}</code></td>
+      tr.innerHTML = `<td>${b.book_name ?? ""}</td>
         <td>${b.word_count ?? "-"}</td><td>${b.creation_status ?? b.status ?? "-"}</td><td></td>`;
       const del = document.createElement("button");
       del.className = "ghost";
@@ -511,6 +543,13 @@ async function loadNovels(showTable = true) {
       cover.textContent = "封面";
       cover.title = "在系统浏览器打开番茄官网的「书信息（封面）」页，改完回列表刷新";
       cover.onclick = () => window.open(coverPageUrl(b.book_id), "_blank", "noopener");
+      const dl = document.createElement("button");
+      dl.className = "ghost";
+      dl.textContent = "⬇ 下载";
+      dl.title = "把这本书已上传的章节正文下载到你选择的目录（存储方式/格式见列表上方下拉）";
+      dl.dataset.book = String(b.book_id);
+      dl.onclick = () => downloadBook(b, dl);
+      tr.lastElementChild.appendChild(dl);
       tr.lastElementChild.appendChild(cover);
       tr.lastElementChild.appendChild(del);
       tb.appendChild(tr);
@@ -523,8 +562,9 @@ async function loadNovels(showTable = true) {
   if (!novels.length) {
     sel.appendChild(new Option("（账号下暂无书籍，请先在第 3 步建书）", ""));
   } else {
-    for (const b of novels) sel.appendChild(new Option(`${b.book_name ?? ""}（${b.book_id}）`, String(b.book_id)));
+    for (const b of novels) sel.appendChild(new Option(`${b.book_name ?? ""}`, String(b.book_id)));
     if (cur && novels.some((b) => String(b.book_id) === cur)) sel.value = cur;
+    else if (!cur && uiPrefs.pub_book && novels.some((b) => String(b.book_id) === uiPrefs.pub_book)) sel.value = uiPrefs.pub_book; // 首次填充：回填上次用的目标书
   }
   return novels;
 }
@@ -536,7 +576,7 @@ function refreshNovelsAfterLogin(when) {
 }
 
 async function deleteBook(b) {
-  if (!confirm(`确定删除《${b.book_name ?? ""}》（book_id ${b.book_id}）？`)) return;
+  if (!confirm(`确定删除《${b.book_name ?? ""}》？`)) return;
   if (!confirm(`再确认一次：作品一旦删除，将无法恢复！\n仍要删除《${b.book_name ?? ""}》吗？`)) return;
   try {
     const wasSelected = $("pub-book").value === String(b.book_id);
@@ -639,7 +679,7 @@ $("btn-cover").onclick = () => {
   if (!id) { msg($("msg-create"), "还没选中书：先创建书籍，或到 ② 我的书籍里选一本", "err"); return; }
   const b = novels.find((x) => String(x.book_id) === String(id));
   window.open(coverPageUrl(id), "_blank", "noopener"); // Electron 里由主进程 shell.openExternal 转交系统浏览器
-  msg($("msg-create"), `已在浏览器打开${b ? `《${b.book_name}》` : ""}的番茄封面/书信息页（book_id ${id}），改完回列表刷新即可`, "ok");
+  msg($("msg-create"), `已在浏览器打开${b ? `《${b.book_name}》` : "这本书"}的番茄封面/书信息页，改完回列表刷新即可`, "ok");
 };
 
 // ③ 建书失败时看诊断日志（打包版没有控制台；控制台也可按 F12 打开）
@@ -691,7 +731,7 @@ $("btn-create").onclick = async () => {
     if (len < 50 || len > 200) throw new Error(`简介需 50~200 字（当前 ${len} 字）`);
     const r = await api("/api/book/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     lastCreatedBookId = String(r.book_id);
-    msg($("msg-create"), `✅ 建书成功！book_id = ${r.book_id}（已选入发布页目标书籍；换封面请点「🖼 打开封面设置页」）`, "ok");
+    msg($("msg-create"), `✅ 建书成功！《${r.book_name ?? ""}》已自动选入发布页目标书籍（换封面可点「🖼 打开封面设置页」）`, "ok");
     try {
       await loadNovels(false);
       $("pub-book").value = String(r.book_id);
@@ -837,13 +877,14 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
   const volText = volOrder.length > 1 || volOrder[0]?.name
     ? "\n卷顺序：" + volOrder.map((g) => `${g.name || "（书根/默认卷）"} ${g.count}章`).join(" → ")
     : "";
+  const pubName = $("pub-book").selectedOptions[0]?.textContent || "目标书籍";
   const head = mode === "all"
-    ? `确认向 book_id=${bookId} 按章节顺序发布全部 ${items.length} 章${split}？`
+    ? `确认向《${pubName}》按章节顺序发布全部 ${items.length} 章${split}？`
     : mode === "resume"
       ? `确认继续上传全书：跳过已上传的开头 ${skipCount} 章，从第 ${skipCount + 1} 章起发布剩余 ${items.length} 章${split}？\n（前面已上传的不再重发；匹配到的已传章节走更新）`
       : mode === "one"
         ? `确认${nUpd ? "更新" : "全新上传"}章节「${items[0].title}」？`
-        : `确认向 book_id=${bookId} 发布所选 ${items.length} 章${split}？`;
+        : `确认向《${pubName}》发布所选 ${items.length} 章${split}？`;
   const shown = items.slice(0, 15).map((x) => "· " + x.title).join("\n");
   const more = items.length > 15 ? `\n… 等共 ${items.length} 章` : "";
   if (!confirm(`${head}\n是否使用AI申报：${aiText}\n内容检测方法：${chkText}${volText}\n${shown}${more}`)) return;
@@ -1225,6 +1266,57 @@ $("btn-mnext").onclick = () => { mPage++; showMergedPage(); };
 // 第 4 步选中目标书籍 → 自动加载该书的番茄端章节列表
 $("pub-book").onchange = () => { if ($("pub-book").value) loadRemoteChapters($("pub-book").value); };
 
+// ⬇ 下载一本书的已上传章节（② 我的书籍每行一个按钮；上传的镜像功能）：
+// 点按钮直接弹系统「选择目录」对话框（选完立刻开下）；进度实时写进该行按钮文字；
+// 存储方式/格式取表格上方两个下拉；控制台版（浏览器）没有原生对话框，退回 prompt 输入路径。
+// window.pickDownloadDir 是给预加载桥/自检的间接层：页面与测试都可替换。
+async function downloadBook(b, btn) {
+  const bookId = String(b.book_id);
+  const pick = window.pickDownloadDir || window.pickDirectory;
+  let dest = "";
+  if (pick) {
+    msg($("msg-dl"), "请在弹出的窗口中选择保存目录…", "warn");
+    dest = (await pick({ title: "选择下载目录", defaultPath: uiPrefs.dl_dir || undefined, buttonLabel: "下载到这里" })) || "";
+    if (!dest) { msg($("msg-dl"), "已取消选择，未开始下载", "ok"); return; }
+    saveUiPref("dl_dir", dest); // 记住这次选的目录，下次打开对话框直接从这开
+  } else {
+    dest = String(window.prompt("下载保存路径（绝对路径，不存在会自动创建）", uiPrefs.dl_dir || "") || "").trim();
+    if (!dest) { msg($("msg-dl"), "未填写路径，未开始下载", "ok"); return; }
+  }
+  const mode = $("dl-mode").value;
+  const format = $("dl-format").value;
+  btn.disabled = true;
+  const label = `⬇ ${b.book_name ?? "这本书"}`;
+  let total = 0;
+  let okCount = 0;
+  let failCount = 0;
+  try {
+    msg($("msg-dl"), `《${b.book_name ?? ""}》正在取番茄端章节清单…`, "warn");
+    await apiStream("/api/chapters/download", { book_id: bookId, dest, mode, format, stream: 1 }, (ev) => {
+      if (ev.type === "start") {
+        total = ev.total;
+        msg($("msg-dl"), `《${b.book_name ?? ""}》下载中 0/${total}（保存到 ${ev.dir}）…`, "warn");
+      } else if (ev.type === "chap") {
+        if (ev.ok) okCount++;
+        else failCount++;
+        if (!ev.ok) uplog(`⬇ 下载失败：${ev.title} —— ${ev.error || "未知错误"}`, "err");
+        else uplog(`⬇ ${ev.title} → ${ev.file}`, "");
+        const done = okCount + failCount;
+        btn.textContent = `⬇ ${done}/${total}`;
+        msg($("msg-dl"), `《${b.book_name ?? ""}》下载中 ${done}/${total}（成功 ${okCount}${failCount ? ` / 失败 ${failCount}` : ""}）…`, failCount ? "err" : "warn");
+      } else if (ev.type === "done") {
+        const where = ev.mode === "single" ? `${ev.file}（全部章节）` : ev.dir;
+        msg($("msg-dl"), `✅ 《${b.book_name ?? ""}》下载完成：${ev.count} 章${ev.failed ? `，失败 ${ev.failed} 章（详见④上传日志）` : ""} → ${where}`, ev.failed ? "err" : "ok");
+      }
+    });
+  } catch (e) {
+    msg($("msg-dl"), `❌ 《${b.book_name ?? ""}》下载中断：${e.message}${okCount ? `（已完成 ${okCount} 章，可换「一章一个文件」模式续传）` : ""}`, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⬇ 下载";
+  }
+}
+
 // Tab 切换：①登录状态 ②我的书籍 ③创建新书 ④加载章节 ⑤批量发布（卡片常驻 DOM 保状态）
 function showTab(n) {
   document.querySelectorAll("#tabs .tab").forEach((b) => b.classList.toggle("active", Number(b.dataset.tab) === n));
@@ -1239,8 +1331,10 @@ showTab(1);
 
 // 初始化（书目录回填上次使用的值；无记录则留空，由用户输入或点「浏览」选择）
 (async () => {
+  window.__updateAutoChecked = true; // 自检用标记：确认启动自动检查确实被触发
+  checkUpdate(true).catch(() => {}); // 启动后自动查一次 GitHub 更新（静默：只有发现新版本才提示，且提示会闪烁）
+  await loadUiPrefs(); // 先取回记忆选项（回填 AI/检测/下载控件；目标书回填在 loadNovels 里判断）
   const st = await loadStatus().catch(() => null);
-  checkUpdate(true).catch(() => {}); // 启动后静默查一次 GitHub 更新（只有发现新版本才提示）
   api("/api/book-dir")
     .then((r) => { if (r.dir) $("bk-dir").value = r.dir; })
     .catch(() => {});

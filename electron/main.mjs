@@ -9,7 +9,7 @@ import path from "node:path";
 import fs from "node:fs";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, Menu, session, shell, webContents } from "electron";
+import { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, webContents } from "electron";
 
 // 自检用：造一个最小合法的 .docx（zip + deflateRaw），用来验证 Word 正文读取（不依赖外部文件）
 function makeDocxBuffer(paras) {
@@ -179,7 +179,7 @@ if (!app.requestSingleInstanceLock()) {
       minHeight: 620,
       title: "番茄小说发布工具",
       autoHideMenuBar: true,
-      webPreferences: { spellcheck: false, webviewTag: true },
+      webPreferences: { spellcheck: false, webviewTag: true, preload: path.join(SELF_DIR, "preload.cjs") },
     });
     mainWin.webContents.setUserAgent(UA);
     // 页面 <title> 会随番茄页面变，锁死为工具名
@@ -342,7 +342,7 @@ if (!app.requestSingleInstanceLock()) {
               log.push("登录后表格行=" + tr().length);
               log.push("表格可见=" + (getComputedStyle(document.getElementById("tbl-novels")).display !== "none"));
               log.push("目标书籍下拉项=" + document.getElementById("pub-book").options.length);
-              log.push("签约书删除置灰=" + tr()[1].querySelectorAll("button")[1].disabled);
+              log.push("签约书删除置灰=" + tr()[1].querySelectorAll("button")[2].disabled); // 每行按钮：⬇下载/封面/删除
               window.confirm = () => true;
               document.getElementById("bk-dir").value = "";
               await deleteBook(书目.find((b) => b.book_id === "101") || { book_id: "101", book_name: "测试书A" });
@@ -781,6 +781,11 @@ if (!app.requestSingleInstanceLock()) {
               window.api = async () => ({ ok: true, current: "0.1.5", latest: "v9.9.9", hasUpdate: true, url: "https://y" });
               await checkUpdate(true);
               r.静默有新版本提示 = $("st-update").textContent.includes("9.9.9");
+              r.静默会闪烁 = $("st-update").classList.contains("blink");
+              r.启动自动检查已触发 = Boolean(window.__updateAutoChecked);
+              window.api = async () => ({ ok: true, current: "0.1.5", latest: "v9.9.8", hasUpdate: true, url: "https://y" });
+              await checkUpdate(false);
+              r.手动不闪烁 = !$("st-update").classList.contains("blink");
               window.api = origApi;
               const be = await fetch("/api/update-check").then((x) => x.json()).catch(() => null);
               r.后端形态 = Boolean(be && typeof be.ok === "boolean" && be.current === "${ver}" && typeof be.hasUpdate === "boolean");
@@ -804,7 +809,183 @@ if (!app.requestSingleInstanceLock()) {
               got.静默最新无提示 === true &&
               got.静默失败无提示 === true &&
               got.静默有新版本提示 === true &&
+              got.静默会闪烁 === true &&
+              got.启动自动检查已触发 === true &&
+              got.手动不闪烁 === true &&
               got.后端形态 === true;
+            console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
+            app.exit(ok ? 0 : 1);
+          } else if (process.env.TOMATO_SELFTEST === "download") {
+            // 下载已上传章节（② 我的书籍行内按钮）：假 api 渲染书籍行 + 假 NDJSON 流断言交互，再真调后端（limit=1 小拉）
+            const out = await mainWin.webContents.executeJavaScript(`(async () => {
+              const $ = (id) => document.getElementById(id);
+              const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+              const r = {};
+              const origApi = window.api;
+              const prefSaves = [];
+              window.api = async (p, o) => {
+                if (String(p).startsWith("/api/novels")) return [{ book_id: "bk-test", book_name: "自检书" }];
+                if (String(p).startsWith("/api/prefs")) { prefSaves.push(JSON.parse(o.body || "{}")); return { ok: true }; } // 记忆保存走桩：别污染真 web-state.json
+                return origApi(p, o);
+              };
+              uiPrefs.dl_dir = "/tmp/记忆目录"; // 模拟「上次下载选过目录」
+              showTab(2);
+              await loadNovels(true); // 渲染书籍表：每行应有「⬇ 下载」按钮
+              const btn = document.querySelector('#tbl-novels button[data-book="bk-test"]');
+              r.行内有下载按钮 = Boolean(btn);
+              if (!btn) return JSON.stringify(r);
+              const origFetch = window.fetch;
+              let called = null;
+              const fakeFetch = (path, opts) => {
+                if (!String(path).startsWith("/api/chapters/download")) return origFetch(path, opts);
+                called = JSON.parse(opts.body);
+                const enc = new TextEncoder();
+                const lines = [
+                  JSON.stringify({ type: "start", total: 3, dir: "/tmp/x", mode: called.mode }),
+                  JSON.stringify({ type: "chap", i: 0, total: 3, title: "第1章 甲", ok: true, file: "/tmp/x/第1章 甲.md" }),
+                  JSON.stringify({ type: "chap", i: 1, total: 3, title: "第2章 乙", ok: false, error: "模拟失败" }),
+                  JSON.stringify({ type: "chap", i: 2, total: 3, title: "第3章 丙", ok: true, file: "/tmp/x/第3章 丙.md" }),
+                  JSON.stringify({ type: "done", ok: true, dir: "/tmp/x", mode: called.mode, count: 2, failed: 1, file: called.mode === "single" ? "/tmp/x/书名.txt" : undefined }),
+                ];
+                let k = 0;
+                return Promise.resolve(new Response(new ReadableStream({ pull(c) {
+                  return new Promise((res) => {
+                    setTimeout(() => {
+                      if (k < lines.length && k === 2) window.__midMsg = $("msg-dl").textContent; // 中途抓一次进度文案
+                      if (k >= lines.length) c.close();
+                      else c.enqueue(enc.encode(lines[k++] + "\\n"));
+                      res();
+                    }, 30);
+                  });
+                } }), { status: 200, headers: { "Content-Type": "application/x-ndjson" } }));
+              };
+              window.fetch = fakeFetch;
+              r.预加载桥 = typeof window.pickDirectory === "function"; // preload 的 contextBridge 是否注入成功
+              // 1) 目录对话框点「取消」→ 提示取消且不发请求、按钮不动；对话框应从「记忆目录」打开
+              let pickOpts = null;
+              window.pickDownloadDir = async (o) => { pickOpts = o; return null; }; // 对话框桩：绝不自检弹真窗
+              btn.click();
+              await sleep(120);
+              r.取消提示 = $("msg-dl").textContent;
+              r.取消不发请求 = called === null;
+              r.取消后按钮如常 = btn.disabled === false && btn.textContent === "⬇ 下载";
+              r.默认打开记忆目录 = Boolean(pickOpts && pickOpts.defaultPath === "/tmp/记忆目录");
+              // 2) 正常下载（一章一文件）：对话框返回 /tmp/x；按钮锁定+进度文字、参数透传（不带 volume_id）、完成文案、失败行进日志
+              r.默认格式Word = $("dl-format").value === "docx"; // 界面默认格式应为 Word（用户要求）
+              window.pickDownloadDir = async () => "/tmp/x";
+              $("dl-mode").value = "per_chapter";
+              $("dl-format").value = "md";
+              btn.click();
+              await sleep(80);
+              r.下载中按钮锁定 = btn.disabled === true;
+              r.按钮显示进度 = /⬇ \\d+\\/3/.test(btn.textContent);
+              await sleep(600);
+              r.参数透传 = called && called.book_id === "bk-test" && called.dest === "/tmp/x" && called.mode === "per_chapter" && called.format === "md" && called.stream === 1 && called.volume_id === undefined;
+              r.进度文案 = (window.__midMsg || "").includes("下载中");
+              r.完成文案 = $("msg-dl").textContent;
+              r.失败进日志 = $("uplog-body").textContent.includes("模拟失败");
+              r.按钮已恢复 = btn.disabled === false && btn.textContent === "⬇ 下载";
+              r.目录已记忆 = prefSaves.some((x) => x.dl_dir === "/tmp/x"); // 选过的目录会存进选项记忆
+              // 3) 单文件模式：done 带 file → 完成文案显示合并文件名
+              $("dl-mode").value = "single";
+              btn.click();
+              await sleep(600);
+              r.单文件参数 = called && called.mode === "single";
+              r.单文件文案 = $("msg-dl").textContent;
+              // 收尾：还原并真调后端（打包版凭证真下载 1 章；开发版凭证过期则接受 error 形态）
+              window.fetch = origFetch;
+              window.api = origApi;
+              const novels = await fetch("/api/novels").then((x) => x.json()).catch(() => null);
+              const bid = Array.isArray(novels) && novels.length ? String(novels[0].book_id) : "bk-selftest-maybe-invalid";
+              const be = await fetch("/api/chapters/download", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ book_id: bid, dest: "/tmp/opencode/dl_selftest", mode: "per_chapter", format: "docx", limit: 1 }),
+              }).then((x) => x.json()).catch(() => null);
+              r.后端形态 = Boolean(be && (typeof be.error === "string" || (be.ok === true && typeof be.count === "number" && typeof be.dir === "string")));
+              r.后端下载成功 = Boolean(be && be.ok === true);
+              return JSON.stringify(r);
+            })()`);
+            const got = JSON.parse(out);
+            if (got.后端下载成功 === true) {
+              // docx 真落盘校验（主进程）：zip 文件头是 PK、里面含 word/document.xml（store 法，文件名明文可检索）
+              try {
+                const dlDir = "/tmp/opencode/dl_selftest";
+                const f = fs.readdirSync(dlDir).find((x) => x.endsWith(".docx"));
+                const buf = f ? fs.readFileSync(path.join(dlDir, f)) : null;
+                got.docx落盘 = Boolean(buf && buf[0] === 0x50 && buf[1] === 0x4b && buf.includes(Buffer.from("word/document.xml")));
+              } catch {
+                got.docx落盘 = false;
+              }
+            }
+            for (const [k, v] of Object.entries(got)) console.log(`[selftest] ${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+            const ok =
+              got.行内有下载按钮 === true &&
+              got.预加载桥 === true &&
+              got.取消提示.includes("取消") &&
+              got.取消不发请求 === true &&
+              got.取消后按钮如常 === true &&
+              got.默认打开记忆目录 === true &&
+              got.下载中按钮锁定 === true &&
+              got.按钮显示进度 === true &&
+              got.参数透传 === true &&
+              got.默认格式Word === true &&
+              got.进度文案 === true &&
+              got.完成文案.includes("下载完成") &&
+              got.完成文案.includes("自检书") &&
+              got.完成文案.includes("2 章") &&
+              got.完成文案.includes("失败 1 章") &&
+              got.失败进日志 === true &&
+              got.按钮已恢复 === true &&
+              got.单文件参数 === true &&
+              got.单文件文案.includes("书名.txt") &&
+              got.后端形态 === true &&
+              (got.后端下载成功 !== true || got.docx落盘 === true); // 凭证有效时额外验 docx 真落盘且形态正确
+            console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
+            app.exit(ok ? 0 : 1);
+          } else if (process.env.TOMATO_SELFTEST === "prefs") {
+            // 界面选项记忆：假 api 验证控件回填 + 改动即存；真后端验证 web-state 往返与白名单
+            const out = await mainWin.webContents.executeJavaScript(`(async () => {
+              const $ = (id) => document.getElementById(id);
+              const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+              const r = {};
+              const origApi = window.api;
+              const posts = [];
+              window.api = async (p, o) => {
+                if (String(p).startsWith("/api/prefs")) {
+                  if (o && o.method === "POST") { posts.push(JSON.parse(o.body)); return { ok: true }; }
+                  return { ok: true, prefs: { use_ai: "1", check_type: "full", dl_mode: "single", dl_format: "docx" } };
+                }
+                return origApi(p, o);
+              };
+              uiPrefs = {};
+              await loadUiPrefs(); // 假 prefs → 控件应被填充
+              r.记忆AI回填 = $("pub-ai").value === "1";
+              r.记忆检测回填 = $("pub-check").value === "full";
+              r.记忆模式回填 = $("dl-mode").value === "single";
+              r.记忆格式回填 = $("dl-format").value === "docx";
+              $("pub-ai").value = "2";
+              $("pub-ai").dispatchEvent(new Event("change"));
+              $("dl-format").value = "txt";
+              $("dl-format").dispatchEvent(new Event("change"));
+              await sleep(80);
+              r.改AI即存 = posts.some((x) => x.use_ai === "2");
+              r.改格式即存 = posts.some((x) => x.dl_format === "txt");
+              // 真后端往返（测完把原值写回，不污染真实记忆）；垃圾键应被白名单挡掉
+              window.api = origApi;
+              const before = await fetch("/api/prefs").then((x) => x.json()).catch(() => null);
+              const p1 = await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: "full", junk: "x" }) }).then((x) => x.json()).catch(() => null);
+              const after = await fetch("/api/prefs").then((x) => x.json()).catch(() => null);
+              r.后端往返 = Boolean(p1 && p1.ok === true && after && after.prefs && after.prefs.check_type === "full");
+              r.白名单挡垃圾键 = Boolean(after && after.prefs && after.prefs.junk === undefined);
+              await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: (before && before.prefs && before.prefs.check_type) || "base" }) }).catch(() => {});
+              return JSON.stringify(r);
+            })()`);
+            const got = JSON.parse(out);
+            for (const [k, v] of Object.entries(got)) console.log(`[selftest] ${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+            const ok =
+              got.记忆AI回填 === true && got.记忆检测回填 === true && got.记忆模式回填 === true && got.记忆格式回填 === true &&
+              got.改AI即存 === true && got.改格式即存 === true &&
+              got.后端往返 === true && got.白名单挡垃圾键 === true;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else {
@@ -823,6 +1004,17 @@ if (!app.requestSingleInstanceLock()) {
   (async () => {
     await app.whenReady();
     Menu.setApplicationMenu(null);
+    // 「选择目录」原生对话框（页面经 preload 调 pickDirectory）：下载已上传章节点按钮即弹
+    ipcMain.handle("pick-dir", async (e, opts = {}) => {
+      const win = BrowserWindow.fromWebContents(e.sender) || mainWin || undefined;
+      const r = await dialog.showOpenDialog(win, {
+        title: String(opts.title || "选择下载目录"),
+        defaultPath: String(opts.defaultPath || ""),
+        buttonLabel: String(opts.buttonLabel || "下载到这里"),
+        properties: ["openDirectory", "createDirectory"], // 可在对话框里现建新文件夹
+      });
+      return r.canceled ? null : r.filePaths[0];
+    });
     loginSession().setUserAgent(UA); // 内嵌登录页用普通 Chrome UA
     globalThis.__APP_ROOT__ = DATA_DIR;
     await import("../server.mjs"); // server 监听成功后经 __ON_LISTEN__ 开主窗口
