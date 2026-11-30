@@ -493,36 +493,41 @@ if (!app.requestSingleInstanceLock()) {
               const origFetch = window.fetch;
               const origConfirm = window.confirm;
               window.confirm = () => true;
+              let remoteN = 45; // 假番茄端章节数（继续上传场景会改成 40）
               window.api = async (p) => {
                 if (p.startsWith("/api/volumes")) return { volumes: [] };
                 if (p.startsWith("/api/chapters"))
-                  return Array.from({ length: 45 }, (_, i) => ({ item_id: "900" + i, title: "第" + (i + 1) + "章 章" + (i + 1), volume_id: "", volume_name: "" }));
+                  return Array.from({ length: remoteN }, (_, i) => ({ item_id: "900" + i, title: "第" + (i + 1) + "章 章" + (i + 1), volume_id: "", volume_name: "" }));
                 return null;
               };
-              // 假的流式发布：每 10ms 推一行 NDJSON 事件（第 5 章故意失败）
-              const total = 45;
-              let sent = 0;
+              // 假的流式发布：按请求体里的 items 数逐章推 NDJSON 事件（每 10ms 一行，第 5 个故意失败）
+              let pubLast = null; // 记录最近一次 /api/publish 的请求体，供「继续上传」断言
               const stateSeen = new Set(); // 记录状态列出现过的文案（⏳ 是瞬间态，靠快照抓不稳，直接记录）
               const origSetRowState = window.setRowState;
               window.setRowState = (row, kind, text) => {
                 stateSeen.add(text);
                 return origSetRowState(row, kind, text);
               };
-              window.fetch = (path, opts) => {
+              const fakeFetch = (path, opts) => {
                 if (!String(path).startsWith("/api/publish")) return origFetch(path, opts);
+                const body = JSON.parse(opts.body);
+                pubLast = body;
+                const n = (body.items || []).length;
+                const titleOf = (i) => (body.items[i] && body.items[i].title) || "第" + (i + 1) + "章";
+                let k = 0;
                 const enc = new TextEncoder();
                 const next = () => {
-                  if (sent > total * 2) return null;
-                  if (sent === 0) { sent++; return JSON.stringify({ type: "start", total }); }
-                  const k = sent - 1;
-                  sent++;
-                  if (k % 2 === 0) {
-                    const i = k / 2;
-                    return JSON.stringify({ type: "chap", i, total, title: "第" + (i + 1) + "章 章" + (i + 1), action: "start" });
+                  if (k > n * 2) return null;
+                  if (k === 0) { k++; return JSON.stringify({ type: "start", total: n }); }
+                  const j = k - 1;
+                  k++;
+                  if (j % 2 === 0) {
+                    const i = j / 2;
+                    return JSON.stringify({ type: "chap", i, total: n, title: titleOf(i), action: "start" });
                   }
-                  const i = (k - 1) / 2;
+                  const i = (j - 1) / 2;
                   return JSON.stringify({
-                    type: "chap", i, total, title: "第" + (i + 1) + "章 章" + (i + 1), ok: i !== 4,
+                    type: "chap", i, total: n, title: titleOf(i), ok: i !== 4,
                     updated: false, volume: "甲卷", itemId: "900" + i, checks: { base: { risks: [] } },
                     error: i === 4 ? "模拟失败：字数不足" : undefined,
                   });
@@ -545,6 +550,7 @@ if (!app.requestSingleInstanceLock()) {
                   )
                 );
               };
+              window.fetch = fakeFetch;
               const cells = () => [...document.querySelectorAll("#tbl-merged tbody tr")].map((tr) => (tr.children[4] || {}).textContent || "");
               const snap = () => ({
                 页码: $("merged-pager").textContent,
@@ -583,9 +589,30 @@ if (!app.requestSingleInstanceLock()) {
               $("uplog-body").style.height = "400px";
               $("btn-uplog-reset").click();
               const 恢复高度 = $("uplog-body").style.height;
+              // —— 继续上传全书：番茄端假设为只有前 40 章 → 应跳过前 40 章、从第 41 章起发 5 章（第 5 个失败）——
+              remoteN = 40;
+              clearUplog();
+              window.fetch = fakeFetch; // 上一场景结束后 fetch 已还原，这里再打桩（否则会打真接口）
+              window.confirm = () => true; // 上一场景结束后 confirm 已还原，这里再打桩
+              const rowOf = (li) => mergedTrByKey.get(mergedRows.find((r) => r.localIdx === li).key);
+              const cellOf = (li) => ((rowOf(li).children[4] || {}).textContent || "").trim();
+              const r1前 = cellOf(0);
+              const p2 = $("btn-publish-resume").onclick();
+              await new Promise((r) => setTimeout(r, 120));
+              const 续传中 = { r41: cellOf(40), r1: cellOf(0) };
+              await p2;
+              const 续传 = {
+                请求章数: pubLast.items.length,
+                请求首章: pubLast.items[0].title,
+                r41: 续传中.r41, // 进行中快照，仅参考：打包版可能 120ms 还没发到第 41 章
+                r41完成: cellOf(40),
+                r1未动: 续传中.r1 === r1前,
+                摘要: $("msg-publish").textContent,
+                日志: [...$("uplog-body").children].some((d) => d.textContent.includes("继续上传全书")),
+              };
               window.api = origApi;
               window.setRowState = origSetRowState;
-              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen] });
+              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传 });
             })()`);
             const got = JSON.parse(out);
             console.log("[selftest] 150ms=" + JSON.stringify(got.s1));
@@ -594,6 +621,7 @@ if (!app.requestSingleInstanceLock()) {
             console.log(`[selftest] 勾选=${got.勾选} 清除后=${got.清除后} 关闭=${got.关闭后面板}/${got.关闭后按钮} 重开=${got.重开后面板} 高度=${got.高度}→${got.恢复高度}`);
             console.log("[selftest] 状态文案=" + JSON.stringify(got.状态文案));
             console.log("[selftest] 摘要=" + got.摘要);
+            console.log("[selftest] 续传=" + JSON.stringify(got.续传));
             const 四分之一 = (n) => n >= 22 && n <= 28;
             const ok =
               got.mid.面板 !== "none" &&
@@ -612,7 +640,14 @@ if (!app.requestSingleInstanceLock()) {
               got.关闭后面板 === "none" &&
               got.关闭后按钮 !== "none" &&
               got.重开后面板 !== "none" &&
-              got.恢复高度 === "25vh";
+              got.恢复高度 === "25vh" &&
+              // 继续上传全书：只从第一个未上传章节（第 41 章）起发 5 章，前面的行不动
+              got.续传.请求章数 === 5 &&
+              got.续传.请求首章 === "第41章 章41" &&
+              got.续传.r41完成.includes("✅") &&
+              got.续传.r1未动 === true &&
+              got.续传.摘要.includes("成功 4 / 5") &&
+              got.续传.日志 === true;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else if (process.env.TOMATO_SELFTEST === "docmode") {
@@ -708,6 +743,68 @@ if (!app.requestSingleInstanceLock()) {
               got["浏览"].filter((f) => !f.endsWith("(旧版)")).length === 2 &&
               got["浏览"].some((f) => f.endsWith("(旧版)")) &&
               got["浏览单文档"].join(",") === "整本.docx,整本.md,整本.txt";
+            console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
+            app.exit(ok ? 0 : 1);
+          } else if (process.env.TOMATO_SELFTEST === "update") {
+            // GitHub 检测更新：前端渲染（新版本/最新/失败/静默）+ 后端 /api/update-check 返回形态（不依赖 GitHub 是否限流）
+            const ver = app.getVersion();
+            const out = await mainWin.webContents.executeJavaScript(`(async () => {
+              const $ = (id) => document.getElementById(id);
+              const origApi = window.api, origOpen = window.open;
+              let opened = "";
+              window.open = (u) => { opened = u; return null; };
+              const r = {};
+              window.api = async () => ({ ok: true, current: "0.1.5", latest: "v0.2.0", latestVer: "0.2.0", hasUpdate: true, name: "v0.2.0", url: "https://github.com/gengbl/tomato-writer-app/releases/tag/v0.2.0", assets: [], guideFile: "/x/程序目录/新版本使用说明-v0.2.0.md" });
+              await checkUpdate(false);
+              r.新版本文案 = $("st-update").textContent;
+              r.说明提示 = document.querySelector("#st-update .update-guide")?.title || "";
+              const a = document.querySelector("#st-update a");
+              r.有下载链接 = Boolean(a) && a.href === "https://github.com/gengbl/tomato-writer-app/releases/tag/v0.2.0";
+              if (a) a.click();
+              r.点链接打开 = opened;
+              r.按钮已恢复 = $("btn-update").disabled === false && $("btn-update").textContent.includes("检测更新");
+              window.api = async () => ({ ok: true, current: "0.1.5", latest: "v0.1.5", hasUpdate: false, url: "https://x" });
+              await checkUpdate(false);
+              r.最新文案 = $("st-update").textContent;
+              window.api = async () => ({ ok: true, current: "0.1.5", latest: "v0.2.0", hasUpdate: true, url: "https://y", guideError: "GitHub 返回 HTTP 403" });
+              await checkUpdate(false);
+              r.说明失败文案 = $("st-update").textContent;
+              window.api = async () => ({ ok: false, current: "0.1.5", error: "GitHub 返回 HTTP 403" });
+              await checkUpdate(false);
+              r.失败文案 = $("st-update").textContent;
+              window.api = async () => ({ ok: true, current: "0.1.5", latest: "v0.1.5", hasUpdate: false });
+              await checkUpdate(true);
+              r.静默最新无提示 = $("st-update").textContent === "";
+              window.api = async () => { throw new Error("断网"); };
+              await checkUpdate(true);
+              r.静默失败无提示 = $("st-update").textContent === "";
+              window.api = async () => ({ ok: true, current: "0.1.5", latest: "v9.9.9", hasUpdate: true, url: "https://y" });
+              await checkUpdate(true);
+              r.静默有新版本提示 = $("st-update").textContent.includes("9.9.9");
+              window.api = origApi;
+              const be = await fetch("/api/update-check").then((x) => x.json()).catch(() => null);
+              r.后端形态 = Boolean(be && typeof be.ok === "boolean" && be.current === "${ver}" && typeof be.hasUpdate === "boolean");
+              window.open = origOpen;
+              return JSON.stringify(r);
+            })()`);
+            const got = JSON.parse(out);
+            for (const [k, v] of Object.entries(got)) console.log(`[selftest] ${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+            const ok =
+              got.新版本文案.includes("新版本 v0.2.0") &&
+              got.新版本文案.includes("0.1.5") &&
+              got.新版本文案.includes("已存到程序目录") &&
+              got.说明提示 === "/x/程序目录/新版本使用说明-v0.2.0.md" &&
+              got.说明失败文案.includes("使用说明自动下载失败") &&
+              got.说明失败文案.includes("可在发布页手动下载") &&
+              got.有下载链接 === true &&
+              got.点链接打开 === "https://github.com/gengbl/tomato-writer-app/releases/tag/v0.2.0" &&
+              got.按钮已恢复 === true &&
+              got.最新文案.includes("已是最新") &&
+              got.失败文案.includes("403") &&
+              got.静默最新无提示 === true &&
+              got.静默失败无提示 === true &&
+              got.静默有新版本提示 === true &&
+              got.后端形态 === true;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else {

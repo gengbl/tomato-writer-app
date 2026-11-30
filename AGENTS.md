@@ -101,8 +101,17 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 - 前端 `apiStream(path, body, onEvent)` 解析 NDJSON（非 ndjson 响应自动退回普通 JSON）；`doPublish(bookId, items, mode, itemRows)` 的 `itemRows` 与 `items` **同序**，用来逐章定位行更新状态。
 - 状态列只改那一行：`setRowState(row, kind, text)` 用 `mergedTrByKey` 找到 `<tr>` 直接写 `children[4]`，**不重建整表**（重建会丢滚动位置）；`followRowPage(row)` 把 `mPage` 切到该行所在页 + `scrollIntoView`（复选框 `chk-follow` 可关，默认开）。
 - 刷新语义：`loadRemoteChapters(bookId, { keepPage, keepSel })` —— 发布/删除/「刷新章节列表」都**保留当前页、滚动位置和勾选**；只有换书（`mPageBook !== bookId`）才回第 1 页并恢复默认勾选。`buildMerged(keepSel)` 传旧的 `mSelSet` 时按 key 过滤保留。
+- **继续上传全书**（`btn-publish-resume`，mode `"resume"`）：先 `loadRemoteChapters` 刷新匹配状态，再按发布顺序找**第一个没有对应番茄章节的本地章**（`!(row && row.remote)`），`buildAllItems()` 从该下标 slice 后走同一个 `doPublish`。番茄只能追加不能移章 → 起点之后已上传的章走更新路径（带 item_id），不会重复追加。`doPublish` 第 5 参 `skipCount` 只用于确认框/日志措辞。
 - 上传日志窗口：`uplog()/openUplog()/closeUplog()/clearUplog()`；`#uplog-body` 默认 `height:25vh`（窗口 1/4）+ `resize:vertical`（可拖右下角）+ `overflow:auto`；追加行后仅当「本来就在底部」才 `scrollTop = scrollHeight`（用户往上翻历史时不强拉回）。
-- **自检**：`TOMATO_SELFTEST=publish` —— 假 `fetch`（`ReadableStream` + `pull` 每 10ms 推一行事件，45 章）+ 假 `window.api`（卷/章节），断言逐章状态实时变化、当前页跟到最后一页、日志窗口 25vh/自动滚动/清除/关闭/重开、刷新后保留当前页与勾选。两个坑：① 自检里要先 `$("card-4").style.display = ""`，第 ④ 步卡片默认隐藏时 `clientHeight` 全是 0；② 「⏳ 上传中」是瞬间态，**别靠定时快照断言**（打包版消费快会抓不到、误报 FAIL）——用 `window.setRowState` 包一层记录出现过的文案。
+- **自检**：`TOMATO_SELFTEST=publish` —— 假 `fetch`（`ReadableStream` + `pull` 每 10ms 推一行事件，按请求体 items 数产事件）+ 假 `window.api`（卷/章节，`remoteN` 可变），断言逐章状态实时变化、当前页跟到最后一页、日志窗口 25vh/自动滚动/清除/关闭/重开、刷新后保留当前页与勾选，以及**继续上传全书**场景（`remoteN=40` → 请求体应从「第41章」起共 5 章、之前的行状态不动）。坑：① 自检里要先 `$("card-4").style.display = ""`，第 ④ 步卡片默认隐藏时 `clientHeight` 全是 0；② 「⏳ 上传中」是瞬间态，**别靠定时快照断言**（打包版消费快会抓不到、误报 FAIL）——用 `window.setRowState` 包一层记录出现过的文案；③ 场景 1 结束后 `fetch/confirm` 桩已还原，**续传场景必须再打桩**（不打桩会打真番茄接口）；④ 续传的「第 41 章变 ✅」**别用进行中定时快照断言**（打包版消费快，120ms 时可能还没发到该章，实测打包版假 FAIL）——`await` 完 onclick 返回的 Promise 后再读该行状态。
+
+## GitHub 新版本检测
+
+- 后端 `GET /api/update-check`（`server.mjs`）：转发 `https://api.github.com/repos/<UPDATE_REPO>/releases/latest`；`UPDATE_REPO` 常量 `gengbl/tomato-writer-app`（env `TOMATO_UPDATE_REPO` 可覆盖）。`AbortController` 12s 超时；结果缓存 10 分钟（本机匿名访问 GitHub API 限流凶），界面手动点按钮带 `?force=1` 跳过缓存。**任何失败都回 `{ok:false,error}` JSON，不抛错**；仓库无 Release 回 404 → `{ok:true, latest:null, note}`。
+- **版本号 `APP_VERSION` 读「server.mjs 同目录的 package.json」**，不能用 ROOT（打包版 ROOT=`dist-app`，package.json 在 asar 内与 server.mjs 同目录）。比较用 `cmpVersion()`（去 `v` 前缀的点分数字）。
+- 前端：「🔄 检测更新」按钮 + `#st-update` 结果文案在**顶部标题行**（`title-row` flex，与 `<h1>` 同行，任何标签页都可见；文案按状态配 `.new/.ok/.bad` 配色）；`checkUpdate(silent)` 一个函数两用——手动（显示所有结果）/ 启动后静默（**只有 hasUpdate 才显示**，最新/失败都不占提示位）。下载走 `window.open(发布页 URL)`（主进程 `setWindowOpenHandler` 交系统浏览器）。
+- **自动下载新版使用说明**：检测到新版本时服务端把该版 Release 的 `*.md` 附件（优先名字含 guide）存到 `<ROOT>/新版本使用说明-<tag>.md`（已存在则跳过），返回 `guideFile`；失败返回 `guideError`（前端提示「可在发布页手动下载」，不影响新版本提示）。**下载通道两条**：① `api.github.com/repos/<repo>/releases/assets/<id>`（`Accept: application/octet-stream`，实测本机 release 直链 `objects.githubusercontent.com` 超时而这条 1.7s 过）② `browser_download_url` 兜底；单条 30s 超时。验证法：临时目录复制 `server.mjs` + 小版本号 `package.json`（如 0.0.1）+ symlink `node_modules`，`curl /api/update-check?force=1` 看 `guideFile`（不依赖真发新版）。
+- 自检：`TOMATO_SELFTEST=update` —— 假 `window.api` 断言「新版本/最新/失败」三种文案、「有新版本才有链接」、点链接调用 `window.open`（桩捕获）、**guideFile 提示（含文件名 + title=完整路径）与 guideError 提示**、静默模式只提示新版本、失败静默无提示；再真调 `/api/update-check` 只断言**返回形态**（`ok` 布尔 + `current` == `app.getVersion()`），不依赖 GitHub 是否限流。
 
 ## 章节来源（三种模式）与 Word 支持
 
@@ -134,6 +143,7 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 
 - 本机 npm 会拦 install scripts，装 electron 二进制要手动跑 `node node_modules/electron/install.js`
 - 跑 Electron 需要 `--no-sandbox`；旧的 AppImage 残留进程会持单实例锁导致新实例静默退出（`pkill -f "[t]omato-writer"`）。注意 pkill 要和启动/构建命令**分成两条命令**跑：同一条命令的命令行里含 `tomato-writer`，`pkill -f` 会把执行命令的 shell 自己杀掉。同理 `pkill -f "[s]erver[.]mjs"` 与 `node --check server.mjs` 写在同一条命令里也会被杀（命令行里出现了 `server.mjs` 字样）——**pkill 一律单独一条**，查残留用 `pgrep -fa "[s]erve[r].mjs"`。另一个坑：**electron-builder 打包进行中也不能 pkill `[t]omato-writer`**——打包子进程（压缩 `tomato-writer-app-*.zip` 等）命令行同样命中，会把正在跑的打包 kill 掉（exit 143）；要清 AppImage 残留就在打包间隙做
+- **连续跑多个 `TOMATO_SELFTEST` 要一次一个进程、确认上一个已退出**：上一个实例还没完全退出时，下一个会被单实例锁静默杀掉——日志里连「番茄发布工具已启动」都没有，容易误判成「代码在这个 Electron 版本下挂了」（E32 下 publish/volumes 曾这样假 FAIL，重跑即 PASS）
 - 番茄登录 Cookie 会过期（`.env` 里的 `TOMATO_COOKIE`），过期时接口报鉴权错，需重新走内嵌扫码登录
 - 番茄 `code=-2 参数有误` = 必填参数缺失或格式不对（例：建书省略 `thumb_uri` 就这样报）。查这类问题别靠真建书试错，用**安全探测法**：`book_name` 填账号里已存在的书名 → 参数过关番茄回 `-2006 该书名已存在`（不会真建出书），回 `-2` 说明参数本身有问题
 - 中文文件名会被 GitHub Release 附件名啃坏：`使用说明.md` 作为附件会变成 `default.md`（产物名同理），所以附件一律 ASCII（`tomato-writer-guide.md`）

@@ -29,6 +29,104 @@ function logApp(...parts) {
   console.log(line);
 }
 
+// —— GitHub 新版本检测 ——
+// 版本号读「server.mjs 同目录的 package.json」（不能用 ROOT：打包版 ROOT=dist-app，package.json 在 asar 内与 server.mjs 同目录）
+const APP_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "package.json"), "utf8"));
+    return String(pkg.version || "0.0.0");
+  } catch {
+    return "0.0.0";
+  }
+})();
+const UPDATE_REPO = process.env.TOMATO_UPDATE_REPO || "gengbl/tomato-writer-app";
+// 点分数字版本比较：a>b 回 1、相等 0、a<b 回 -1（去掉 v 前缀；非数字段按 0 处理）
+function cmpVersion(a, b) {
+  const pa = String(a).replace(/^v/i, "").split(".").map((x) => parseInt(x, 10) || 0);
+  const pb = String(b).replace(/^v/i, "").split(".").map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+let updateCache = null; // { at, data }：GitHub 匿名限流很凶，10 分钟内复用结果（界面「检测更新」带 force=1 可跳过）
+// 检测到新版本时自动把该版 Release 的使用说明附件存到程序目录（小文件，下载失败不影响「有新版本」提示）。
+// 两条通道：① asset API（走 api.github.com，实测国内网络比 release 直链稳）② browser_download_url 兜底
+async function downloadUpdateGuide(asset, tag) {
+  const file = path.join(ROOT, `新版本使用说明-${tag}.md`);
+  if (fs.existsSync(file)) return { file };
+  const tries = [];
+  if (asset.id) tries.push({ url: `https://api.github.com/repos/${UPDATE_REPO}/releases/assets/${asset.id}`, extra: { Accept: "application/octet-stream" } });
+  if (asset.browser_download_url) tries.push({ url: String(asset.browser_download_url), extra: {} });
+  let lastErr = "没有可用的下载链接";
+  for (const t of tries) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 30000);
+    try {
+      const res = await fetch(t.url, { signal: ac.signal, headers: { "User-Agent": "tomato-writer-app", ...t.extra } });
+      if (!res.ok) { lastErr = `GitHub 返回 HTTP ${res.status}`; continue; }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length || buf.length > 5 * 1024 * 1024) { lastErr = "使用说明文件异常（空或过大）"; continue; }
+      fs.writeFileSync(file, buf);
+      return { file };
+    } catch (e) {
+      lastErr = e && e.name === "AbortError" ? "下载使用说明超时" : `下载使用说明失败：${e && e.message ? e.message : e}`;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { error: lastErr };
+}
+async function checkGitHubUpdate(force = false) {
+  if (!force && updateCache && Date.now() - updateCache.at < 10 * 60 * 1000) return updateCache.data;
+  let data;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12000);
+  try {
+    const res = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
+      signal: ac.signal,
+      headers: { "User-Agent": "tomato-writer-app", Accept: "application/vnd.github+json" },
+    });
+    if (res.status === 404) {
+      data = { ok: true, current: APP_VERSION, latest: null, hasUpdate: false, note: "GitHub 上还没有发布过版本" };
+    } else if (!res.ok) {
+      data = { ok: false, current: APP_VERSION, error: `GitHub 返回 HTTP ${res.status}（可能触发匿名限流，稍后再试）` };
+    } else {
+      const j = await res.json();
+      const tag = String(j.tag_name || "");
+      const ver = tag.replace(/^v/i, "");
+      data = {
+        ok: true,
+        current: APP_VERSION,
+        latest: tag,
+        latestVer: ver,
+        hasUpdate: Boolean(ver) && cmpVersion(ver, APP_VERSION) > 0,
+        name: String(j.name || tag),
+        url: String(j.html_url || `https://github.com/${UPDATE_REPO}/releases`),
+        published: String(j.published_at || ""),
+        assets: (Array.isArray(j.assets) ? j.assets : []).map((a) => ({ name: String(a.name), url: String(a.browser_download_url || "") })),
+      };
+      // 有新版本 → 把该版使用说明附件（Release 里的 *.md，优先名字含 guide 的）下载到程序目录，用户下载新版时一起能看
+      if (data.hasUpdate) {
+        const mds = (Array.isArray(j.assets) ? j.assets : []).filter((a) => /\.md$/i.test(String(a.name || "")) && a.browser_download_url);
+        const g = mds.find((a) => /guide/i.test(String(a.name))) || mds[0];
+        if (g) {
+          const dl = await downloadUpdateGuide(g, tag);
+          if (dl.file) data.guideFile = dl.file;
+          else data.guideError = dl.error;
+        }
+      }
+    }
+  } catch (e) {
+    data = { ok: false, current: APP_VERSION, error: e && e.name === "AbortError" ? "连接 GitHub 超时" : `GitHub 检测失败：${e && e.message ? e.message : e}` };
+  } finally {
+    clearTimeout(timer);
+  }
+  updateCache = { at: Date.now(), data };
+  return data;
+}
+
 // 前端状态记忆（上次使用的书目录等），JSON：{ bookDir }
 const STATE_FILE = path.join(ROOT, "web-state.json");
 function loadState() {
@@ -1198,6 +1296,12 @@ const server = http.createServer(async (req, res) => {
 
       case "POST /api/refresh-token": {
         json(res, 200, await refreshCsrf());
+        return;
+      }
+
+      // GitHub 最新版本检测（纯读、不碰番茄；10 分钟缓存，?force=1 跳过缓存）
+      case "GET /api/update-check": {
+        json(res, 200, await checkGitHubUpdate(url.searchParams.get("force") === "1"));
         return;
       }
 

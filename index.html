@@ -12,6 +12,14 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 "PingFang SC", "Microsoft YaHei", sans-serif; padding: 20px 24px 60px; max-width: 1080px; margin-inline: auto; }
   h1 { font-size: 20px; margin: 0 0 4px; }
+  .title-row { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; flex-wrap: wrap; }
+  .title-row h1 { margin: 0; }
+  .update-slot { font-size: 13px; font-weight: 600; } /* 检测结果放标题行，醒目配色 */
+  .update-slot.new { color: var(--warn); }
+  .update-slot.ok { color: var(--ok); }
+  .update-slot.bad { color: var(--err); }
+  .update-slot a { color: var(--accent); }
+  .update-guide { color: var(--dim); font-weight: 400; } /* 「使用说明已存到…」是补充信息，弱化配色 */
   .sub { color: var(--dim); font-size: 12px; margin-bottom: 18px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
   .card h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
@@ -47,7 +55,11 @@
 </style>
 </head>
 <body>
-<h1>番茄小说发布工具</h1>
+<div class="title-row">
+  <h1>番茄小说发布工具</h1>
+  <button id="btn-update" class="ghost" title="到 GitHub 检查是否有新版本（不改动任何东西）">🔄 检测更新</button>
+  <span id="st-update" class="update-slot"></span>
+</div>
 <div class="sub">本地服务 · 鉴权读自 <code>.env</code>（Cookie + CSRF Token）· 仅监听 127.0.0.1</div>
 
 <div class="tabs" id="tabs">
@@ -164,6 +176,7 @@
     </div>
     <div style="display:flex;align-items:center;gap:8px">
       <button id="btn-publish-all">全书上传（按章节顺序）</button>
+      <button id="btn-publish-resume" title="按发布顺序从第一个「番茄端还没有对应章节」的本地章开始发到结尾；之前已上传的自动跳过（中途失败后续传就用这个）">⏭ 继续上传全书（从第一个未上传章节起）</button>
       <button id="btn-publish">发布所选章节（逐章提交，遇错即停）</button>
     </div>
   </div>
@@ -316,6 +329,48 @@ $("btn-refresh").onclick = async () => {
   } catch (e) { msg($("msg-status"), `❌ ${e.message}`, "err"); }
   $("btn-refresh").disabled = false;
 };
+
+// ① GitHub 版本检测：走本地 /api/update-check（服务端转发 GitHub、10 分钟缓存）。silent=启动后静默查——只有发现新版本才提示，最新/失败都不打扰
+async function checkUpdate(silent) {
+  const btn = $("btn-update"), el = $("st-update");
+  if (!silent) { btn.disabled = true; btn.textContent = "🔄 检测中…"; }
+  let r = null, err = "";
+  try { r = await api("/api/update-check" + (silent ? "" : "?force=1")); } catch (e) { err = e.message; }
+  if (!silent) { btn.disabled = false; btn.textContent = "🔄 检测更新"; }
+  el.innerHTML = "";
+  el.className = "update-slot";
+  if (r && r.hasUpdate) {
+    el.classList.add("new");
+    el.append(`🆕 新版本 ${r.latest}（当前 ${r.current}） `);
+    const a = document.createElement("a");
+    a.href = r.url;
+    a.textContent = "在浏览器打开发布页";
+    a.onclick = (ev) => { ev.preventDefault(); window.open(r.url, "_blank"); }; // Electron 里由主进程交给系统浏览器
+    el.append(a);
+    if (r.guideFile) {
+      const g = document.createElement("span");
+      g.className = "update-guide";
+      const p = String(r.guideFile);
+      g.textContent = ` · 新版使用说明已存到程序目录（${p.split(/[\\/]/).pop()}）`;
+      g.title = p;
+      el.append(g);
+    } else if (r.guideError) {
+      const g = document.createElement("span");
+      g.className = "update-guide";
+      g.textContent = ` · 使用说明自动下载失败（${r.guideError}），可在发布页手动下载`;
+      el.append(g);
+    }
+  } else if (!r) {
+    if (!silent) { el.classList.add("bad"); el.textContent = `❌ 检测更新失败：${err || "本地服务无响应"}`; }
+  } else if (r.ok && r.latest === null) {
+    if (!silent) { el.classList.add("ok"); el.textContent = `✅ GitHub 上还没有发布过版本（当前 v${r.current}）`; }
+  } else if (r.ok) {
+    if (!silent) { el.classList.add("ok"); el.textContent = `✅ 已是最新版本（v${r.current}）`; }
+  } else {
+    if (!silent) { el.classList.add("bad"); el.textContent = `❌ ${r.error || "检测更新失败"}`; }
+  }
+}
+$("btn-update").onclick = () => checkUpdate(false);
 
 // ① 登录番茄账号（弹系统 Chrome 窗口扫码，服务端轮询登录态、自动收 Cookie + 签发 Token）
 let loginPoll = null;
@@ -760,10 +815,11 @@ function saveBookDir(dir) {
 }
 $("bk-dir").onchange = () => saveBookDir($("bk-dir").value);
 
-// ⑤ 批量发布（mode: "sel"=按勾选 / "all"=全书按章节顺序 / "one"=单章）
+// ⑤ 批量发布（mode: "sel"=按勾选 / "all"=全书按章节顺序 / "resume"=继续全书（从第一个未上传章起） / "one"=单章）
 // itemRows：与 items 同序的章节总表行，用来边上传边更新「状态」列并把当前页跟到正在上传的章节
+// skipCount：resume 模式跳过的开头章数，仅用于确认框/日志措辞
 let publishing = false;
-async function doPublish(bookId, items, mode, itemRows = []) {
+async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
   const useAi = $("pub-ai").value;
   const checkType = $("pub-check").value;
   const aiText = useAi === "1" ? "是（使用了AI工具）" : "否（未使用AI）";
@@ -783,15 +839,18 @@ async function doPublish(bookId, items, mode, itemRows = []) {
     : "";
   const head = mode === "all"
     ? `确认向 book_id=${bookId} 按章节顺序发布全部 ${items.length} 章${split}？`
-    : mode === "one"
-      ? `确认${nUpd ? "更新" : "全新上传"}章节「${items[0].title}」？`
-      : `确认向 book_id=${bookId} 发布所选 ${items.length} 章${split}？`;
+    : mode === "resume"
+      ? `确认继续上传全书：跳过已上传的开头 ${skipCount} 章，从第 ${skipCount + 1} 章起发布剩余 ${items.length} 章${split}？\n（前面已上传的不再重发；匹配到的已传章节走更新）`
+      : mode === "one"
+        ? `确认${nUpd ? "更新" : "全新上传"}章节「${items[0].title}」？`
+        : `确认向 book_id=${bookId} 发布所选 ${items.length} 章${split}？`;
   const shown = items.slice(0, 15).map((x) => "· " + x.title).join("\n");
   const more = items.length > 15 ? `\n… 等共 ${items.length} 章` : "";
   if (!confirm(`${head}\n是否使用AI申报：${aiText}\n内容检测方法：${chkText}${volText}\n${shown}${more}`)) return;
   publishing = true;
   $("btn-publish").disabled = true;
   $("btn-publish-all").disabled = true;
+  $("btn-publish-resume").disabled = true;
   const chk = (x) => {
     const parts = [];
     const b = x.checks?.base, f = x.checks?.full;
@@ -801,7 +860,7 @@ async function doPublish(bookId, items, mode, itemRows = []) {
   };
   const total = items.length;
   openUplog();
-  uplog(`▶ ${mode === "all" ? "全书上传" : mode === "one" ? "单章上传" : "上传所选"}共 ${total} 章 · ${new Date().toLocaleTimeString()} · AI申报：${aiText} · ${chkText}`, "warn");
+  uplog(`▶ ${mode === "all" ? "全书上传" : mode === "resume" ? `继续上传全书（跳过已上传的 ${skipCount} 章）` : mode === "one" ? "单章上传" : "上传所选"}共 ${total} 章 · ${new Date().toLocaleTimeString()} · AI申报：${aiText} · ${chkText}`, "warn");
   msg($("msg-publish"), `发布中 0/${total}（逐章提交，状态列与下方上传日志实时更新）…`, "warn");
   let okCount = 0;
   let failCount = 0;
@@ -844,6 +903,7 @@ async function doPublish(bookId, items, mode, itemRows = []) {
   publishing = false;
   $("btn-publish").disabled = false;
   $("btn-publish-all").disabled = false;
+  $("btn-publish-resume").disabled = false;
 }
 $("btn-publish").onclick = async () => {
   const bookId = $("pub-book").value;
@@ -853,10 +913,7 @@ $("btn-publish").onclick = async () => {
   await doPublish(bookId, rows.map(rowItem), "sel", rows);
 };
 // 全书上传：不看勾选状态，把第 4 步加载的本地章节按章节顺序全部发布（远端已存在的自动走更新路径）
-$("btn-publish-all").onclick = async () => {
-  const bookId = $("pub-book").value;
-  if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
-  if (!chapters.length) { msg($("msg-publish"), "❌ 请先在第 4 步加载书目录章节", "err"); return; }
+function buildAllItems(bookId) {
   const rowByLocalIdx = new Map(mergedRows.filter((r) => r.local).map((r) => [r.localIdx, r]));
   const itemRows = [];
   const items = chapters.map((c, i) => {
@@ -866,7 +923,28 @@ $("btn-publish-all").onclick = async () => {
     if (row?.remote) { it.item_id = vId(row.remote); it.volume_id = String(row.remote.volume_id ?? ""); }
     return it;
   });
+  return { items, itemRows };
+}
+$("btn-publish-all").onclick = async () => {
+  const bookId = $("pub-book").value;
+  if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
+  if (!chapters.length) { msg($("msg-publish"), "❌ 请先在第 4 步加载书目录章节", "err"); return; }
+  const { items, itemRows } = buildAllItems();
   await doPublish(bookId, items, "all", itemRows);
+};
+// 继续上传全书：先刷新番茄端章节，按发布顺序找到第一个「番茄端还没有对应章节」的本地章，从它发到结尾。
+// 已上传（能匹配上）的章节自动跳过；上传中途失败（遇错即停）后接着传就用这个，不用整本书重发。
+$("btn-publish-resume").onclick = async () => {
+  const bookId = $("pub-book").value;
+  if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
+  if (!chapters.length) { msg($("msg-publish"), "❌ 请先在第 4 步加载书目录章节", "err"); return; }
+  msg($("msg-publish"), "先刷新番茄端章节，找出还没上传的起点…", "warn");
+  await loadRemoteChapters(bookId, { keepPage: true, keepSel: true });
+  const rowByLocalIdx = new Map(mergedRows.filter((r) => r.local).map((r) => [r.localIdx, r]));
+  const start = chapters.findIndex((c, i) => { const r = rowByLocalIdx.get(i); return !(r && r.remote); });
+  if (start === -1) { msg($("msg-publish"), "全部章节在番茄端都已上传（要对齐内容可用「全书上传」逐章更新）", "ok"); return; }
+  const { items, itemRows } = buildAllItems();
+  await doPublish(bookId, items.slice(start), "resume", itemRows.slice(start), start);
 };
 
 // ⑤ 章节总表：本地书目录 × 番茄端已上传。有卷时按「卷 + 章节」对齐，无卷时按章节号对齐（前端分页 20/50/100；所有行常驻 DOM，翻页只切显隐）
@@ -1162,6 +1240,7 @@ showTab(1);
 // 初始化（书目录回填上次使用的值；无记录则留空，由用户输入或点「浏览」选择）
 (async () => {
   const st = await loadStatus().catch(() => null);
+  checkUpdate(true).catch(() => {}); // 启动后静默查一次 GitHub 更新（只有发现新版本才提示）
   api("/api/book-dir")
     .then((r) => { if (r.dir) $("bk-dir").value = r.dir; })
     .catch(() => {});
