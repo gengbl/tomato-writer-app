@@ -82,35 +82,12 @@ jobs:
           name: tomato-writer-app-macos
           path: dist-app/*.dmg
 
-  build-macos-legacy:
-    # 老 Mac 兼容包：macOS 10.15（Catalina）。Electron ≥33 不支持 Catalina，这个 job 固定用 Electron 32.3.3（最后支持 10.15 的大版本）。
-    # 产物名带 macos10.15 以区别新包；只打 x64（10.15 没有 Apple Silicon）。新包（build-macos）不受影响。
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: 打老 Mac dmg（x64，Electron 32.3.3，先试 ad-hoc 签名）
-        run: |
-          npm run build:app:mac:legacy -- --config.mac.identity=- \
-            || (echo "::warning::ad-hoc 签名失败，回退为未签名打包" && npm run build:app:mac:legacy)
-      - name: 失败时把构建日志摘要暴露到 Step Summary（免登录可查）
-        if: failure()
-        run: |
-          LOG=$(ls -t ~/Library/electron-builder/Log/*.log ~/.log/electron-builder/*.log 2>/dev/null | head -1)
-          [ -n "$LOG" ] && tail -c 4000 "$LOG" >> "$GITHUB_STEP_SUMMARY"
-          echo "老 Mac 构建失败，日志尾部见上方" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: tomato-writer-app-macos-legacy
-          path: dist-app/*macos10.15*.dmg
+  # 老 Mac（macOS 10.15）兼容包不在 CI 构建：mac runner 上打 Electron 32 的包不稳定（实测失败），
+  # 需要时在 macOS 本机跑 npm run build:app:mac:legacy（产物名带 macos10.15），手动作为附件上传 Release。
 
   # 推送 v* 标签（如 v0.1.0）时自动创建 Release 并附带安装包
   release:
-    needs: [build-windows, build-linux, build-macos, build-macos-legacy]
+    needs: [build-windows, build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -139,6 +116,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           VER=$(node -p "require('./package.json').version")
+          # 注意：x64-macos10.15.dmg 不在 CI 构建，若用本地包（build:app:mac:legacy）手动上传到 Release，这个白名单项能防止重跑本步骤时被误删
           KEEP=("tomato-writer-app-$VER.exe" "tomato-writer-app-$VER.AppImage" "tomato-writer-app-$VER-arm64.dmg" "tomato-writer-app-$VER-x64.dmg" "tomato-writer-app-$VER-x64-macos10.15.dmg" "tomato-writer-guide.md")
           REL_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/$TAG" | jq -r .id)
           curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$REL_ID/assets?per_page=100" |

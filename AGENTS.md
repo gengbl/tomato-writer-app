@@ -27,7 +27,7 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 - 本机打的 mac 包**只能验证包结构**（`unzip -Z` 看可执行位、`Contents/Info.plist`、`app.asar` 里含最新代码），不能在 Linux 上运行；界面与登录必须在真 Mac 上验证
 - 未签名：Mac 首次打开要右键「打开」（或 `xattr -dr com.apple.quarantine`），说明文档里已写明
 - 下载 Electron darwin 包偶发 600s 超时（`Timeout awaiting 'request'`），重跑同一条命令即可
-- **老 Mac 兼容包（macOS 10.15 Catalina）**：Electron ≥33 不再支持 10.15（Chromium 上游砍的，跑起来缺 `UniformTypeIdentifiers` 直接 dyld 崩）、≥38 要求 macOS 12。老包固定 **Electron 32.3.3**（最后支持 10.15 的大版本），通过 CLI `--config.electronVersion=32.3.3` 覆盖，**不改仓库依赖**；只打 x64（10.15 没有 Apple Silicon）；产物名带 `macos10.15` 与新包区分（`tomato-writer-app-<版本>-x64-macos10.15.zip/.dmg`）。本机验证法：`/tmp/opencode/e32` 里 `npm i electron@32.3.3`（install script 被拦就手动 `node node_modules/electron/install.js`），用它的 `electron --no-sandbox <仓库>` 跑 `TOMATO_SELFTEST`——Electron 32 的 Linux 二进制能验证主进程/前端 API 兼容性（mac 上真实运行仍需实机）
+- **老 Mac 兼容包（macOS 10.15 Catalina）**：Electron ≥33 不再支持 10.15（Chromium 上游砍的，跑起来缺 `UniformTypeIdentifiers` 直接 dyld 崩）、≥38 要求 macOS 12。老包固定 **Electron 32.3.3**（最后支持 10.15 的大版本），通过 CLI `--config.electronVersion=32.3.3` 覆盖，**不改仓库依赖**；只打 x64（10.15 没有 Apple Silicon）；产物名带 `macos10.15` 与新包区分（`tomato-writer-app-<版本>-x64-macos10.15.zip/.dmg`）。**不在 CI 构建**（v0.1.6 起移除 `build-macos-legacy` job：CI 上该 job 因 npm 脚本缺 `--publish never` 触发隐式 publish 失败，见「已知坑」；要发老包就在 macOS 本机 `npm run build:app:mac:legacy` 出 dmg 后**手动上传 Release**，KEEP 白名单里保留了该项防误删）。本机 Linux 只能打 zip（`build:app:mac:legacy:local`）。本机验证法：`/tmp/opencode/e32` 里 `npm i electron@32.3.3`（install script 被拦就手动 `node node_modules/electron/install.js`），用它的 `electron --no-sandbox <仓库>` 跑 `TOMATO_SELFTEST`——Electron 32 的 Linux 二进制能验证主进程/前端 API 兼容性（mac 上真实运行仍需实机）
 - **数据目录按平台分流**（`electron/main.mjs`）：Win/Linux = 程序所在目录（AppImage 用 `APPIMAGE`）；macOS = `app.getPath("appData")/tomato-writer`（`.app` 内部会被更新覆盖、且不是「程序旁边」），首次运行要 `mkdirSync(DATA_DIR)`
 
 产物命名统一 `tomato-writer-app-<版本号>.exe` / `.AppImage`：只用 ASCII，不要中文文件名（Release/网盘附件名会被非 ASCII 弄坏）。
@@ -148,6 +148,7 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 - 番茄 `code=-2 参数有误` = 必填参数缺失或格式不对（例：建书省略 `thumb_uri` 就这样报）。查这类问题别靠真建书试错，用**安全探测法**：`book_name` 填账号里已存在的书名 → 参数过关番茄回 `-2006 该书名已存在`（不会真建出书），回 `-2` 说明参数本身有问题
 - 中文文件名会被 GitHub Release 附件名啃坏：`使用说明.md` 作为附件会变成 `default.md`（产物名同理），所以附件一律 ASCII（`tomato-writer-guide.md`）
 - `softprops/action-gh-release` 的 `preremove: true` 清不掉「改名之前」的旧附件（实测 `default.md` 仍在），`build.yml` 里有个「删除不在白名单里的 Release 附件」步骤用 `secrets.GITHUB_TOKEN` 兜底删
+- **electron-builder 在 git tag 上会触发「隐式 publish」**（v26：`Implicit publishing triggered by git tag`），要 GitHub token，CI 步骤里没给 `GH_TOKEN` 就 `⨯ GitHub Personal Access Token is not set` 退出 1——**产物其实已经打完了**，而且 `||` 回退分支会被误报成「签名失败」（v0.1.6 的 build-macos-legacy 就是这么挂的）。CI 里所有 electron-builder 调用必须显式 `--publish never`（npm 脚本 `build:app:*` 没带，`build.yml` 的 build-macos 步骤用 npx 手写了 `--publish never`）
 - 本机 `api.github.com` 匿名访问限流很凶（轮询几次就 403），查 CI 状态要节制次数，或改看网页 HTML / `releases/download/...` 探测（302/200 = 附件在）
 - `npx electron` 跑 `TOMATO_SELFTEST` 时**退出码不可靠**（断言 FAIL 也可能返回 0），判断结果要看日志里的 `[selftest] 结果：PASS/FAIL` 行
 - `books` 自检会被「启动时已登录 → 主动加载书籍列表」的真实请求覆盖假数据，所以自检里先等 `msg-novels` 出结果再 mock（这是自检竞态，不是应用 bug）
