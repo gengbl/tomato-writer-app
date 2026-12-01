@@ -508,9 +508,9 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 }
 
 // ---------- 按 articlewriter 约定扫描书籍目录 ----------
-// 结构：<书名>/第NN章-<标题>/NN-<标题>.md（正文）＋ NN-<标题>-大纲/场景/人物/人物关系/信息/摘要.md（辅助）
+// 结构：<书名>/第NN章-<标题>/NN-<标题>.(md|txt|docx)（正文）＋ NN-<标题>-大纲/场景/人物/人物关系/信息/摘要.(md|txt|docx)（辅助）
 // 有卷模式时章节目录位于 <书名>/<卷名>/ 下；「引言」为保留目录，跳过。
-// 正文文件回退顺序：NN-<标题>.md → 第NN章-<标题>.md → 章节.md → 非辅助后缀的任意 .md
+// 正文文件回退顺序：NN-<标题>.* → 第NN章-<标题>.* → 章节.* → 非辅助后缀的任意 md/txt/docx（同名多种扩展时 md 优先）
 // 平铺结构（无章节目录时自动启用）：<书名>/01.md、02-标题.txt、第3章 标题.md……一文件一章，
 // 序号与标题优先取文件名，取不到再看正文首行（第X章 标题，支持中文数字），再不行按排序续号。
 
@@ -639,6 +639,29 @@ function readDocxText(file) {
   return docxToText(zipExtract(buf, main).toString("utf8"));
 }
 
+// 文本编码自动识别：BOM 优先（UTF-8 / UTF-16LE / UTF-16BE）→ 严格 UTF-8 → GB18030（兼容 GBK/GB2312/ANSI）。
+// 中文小说 .txt 很多是 Windows 记事本存的 ANSI（GBK），直接按 UTF-8 读会变成一串「�」。
+function decodeTextBuffer(buf) {
+  if (!buf || !buf.length) return "";
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString("utf8"); // UTF-8 BOM
+  if (buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le"); // UTF-16LE BOM
+  if (buf[0] === 0xfe && buf[1] === 0xff) {
+    // UTF-16BE：Node 没有现成编码名，交换字节后按 LE 解
+    const swapped = Buffer.from(buf.subarray(2));
+    swapped.swap16();
+    return swapped.toString("utf16le");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch { /* 不是合法 UTF-8 → 继续试 GBK */ }
+  try {
+    const text = new TextDecoder("gb18030", { fatal: true }).decode(buf);
+    warnLoad("检测到非 UTF-8 文本（GBK/ANSI 编码），已自动转换读取");
+    return text;
+  } catch { /* 环境不支持 gb18030 或字节不是合法 GBK → 兜底按 UTF-8（可能带替换符） */ }
+  return buf.toString("utf8");
+}
+
 // 读正文（md/txt/docx）；旧版 .doc 明确报错（OLE 二进制解析成本高，让用户另存为 .docx）
 function readNovelText(file) {
   if (DOC_LEGACY_RE.test(file))
@@ -651,7 +674,7 @@ function readNovelText(file) {
       throw new TomatoApiError(-1, `读取 .docx 失败：${path.basename(file)}（${e.message}）`);
     }
   }
-  return fs.readFileSync(file, "utf8").replace(/^﻿/, "");
+  return decodeTextBuffer(fs.readFileSync(file)).replace(/^﻿/, "");
 }
 
 // 加载过程中的提醒（旧版 .doc、被跳过的内容等），随 /api/book-chapters 一起回给界面
@@ -861,7 +884,7 @@ function readVolumeMd(bookDir) {
     if (!fs.existsSync(p)) continue;
     let txt;
     try {
-      txt = fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "").replace(/<!--[\s\S]*?-->/g, "");
+      txt = decodeTextBuffer(fs.readFileSync(p)).replace(/^\uFEFF/, "").replace(/<!--[\s\S]*?-->/g, "");
     } catch {
       continue;
     }
@@ -1326,12 +1349,19 @@ function listBookChapters(bookDir) {
         const title = m[2];
         const folder = path.join(dir, ent.name);
         const files = fs.readdirSync(folder).filter((f) => NOVEL_FILE_RE.test(f));
+        // 正文文件名候选：md/txt/docx 都认（同名多种扩展并存时 md 优先，沿用历史约定）
+        const pickNamed = (base) => {
+          const lc = base.toLowerCase();
+          for (const ext of ["md", "txt", "docx"]) {
+            const hit = files.find((f) => f.toLowerCase() === `${lc}.${ext}`);
+            if (hit) return hit;
+          }
+        };
         const file =
-          files.find((f) => f === `${pad(num)}-${title}.md`) ??
-          files.find((f) => f === `第${pad(num)}章-${title}.md`) ??
-          files.find((f) => f === "章节.md") ??
-          files.find((f) => !AUX_SUFFIXES.some((s) => f.endsWith(`${s}.md`))) ??
-          files.find((f) => NOVEL_FILE_RE.test(f) && !AUX_SUFFIXES.some((s) => f.endsWith(`${s}.docx`)));
+          pickNamed(`${pad(num)}-${title}`) ??
+          pickNamed(`第${pad(num)}章-${title}`) ??
+          pickNamed("章节") ??
+          files.find((f) => !isAuxDoc(f));
         if (!file) {
           if (fs.readdirSync(folder).some((f) => DOC_LEGACY_RE.test(f)))
             warnLoad(`${ent.name}/ 里只有旧版 .doc，读不了（请在 Word 里另存为 .docx）`);

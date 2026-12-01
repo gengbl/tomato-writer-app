@@ -700,6 +700,21 @@ if (!app.requestSingleInstanceLock()) {
             fs.writeFileSync(path.join(dir, "平铺docx", "01卷-01章-甲一.docx"), makeDocxBuffer(["甲一平铺正文第一段。", "甲一平铺正文第二段。"]));
             fs.writeFileSync(path.join(dir, "平铺docx", "01卷-02章-甲二.docx"), makeDocxBuffer(["甲二平铺正文。"]));
             fs.writeFileSync(path.join(dir, "平铺docx", "01卷-03章-甲三.doc"), "旧版 doc 内容");
+            // 嵌套章节目录：正文 .txt（旁边有按名字排更前的 -大纲.txt 干扰）+ 章节.txt 兜底名 + md/txt 同名时 md 优先
+            const nested = path.join(dir, "嵌套txt");
+            for (const d of ["第01章-正文txt", "第02章-章节txt", "第03章-md优先"]) fs.mkdirSync(path.join(nested, d), { recursive: true });
+            fs.writeFileSync(path.join(nested, "第01章-正文txt", "01-正文txt-大纲.txt"), "这是大纲，不能被当成正文。");
+            fs.writeFileSync(path.join(nested, "第01章-正文txt", "01-正文txt.txt"), "第一章正文，来自 txt 文件。");
+            fs.writeFileSync(path.join(nested, "第02章-章节txt", "章节.txt"), "第二章正文，章节.txt 兜底名。");
+            fs.writeFileSync(path.join(nested, "第03章-md优先", "03-md优先.txt"), "不该被选中的 txt 正文。");
+            fs.writeFileSync(path.join(nested, "第03章-md优先", "03-md优先.md"), "# 03-md优先\n\n第三章正文，md 优先。");
+            // 编码自动识别：GBK/ANSI 的 txt（Windows 记事本常见）与 UTF-16LE BOM 的 txt 都要正确读出中文
+            fs.mkdirSync(path.join(dir, "编码"), { recursive: true });
+            fs.writeFileSync(
+              path.join(dir, "编码", "gbk.txt"),
+              Buffer.from("b5da31d5c220bcd70a0ad5e2cac72047424b20b1e0c2ebb5c4d5fdcec4a1a30a", "hex") // GBK：「第1章 甲\n\n这是 GBK 编码的正文。\n」
+            );
+            fs.writeFileSync(path.join(dir, "编码", "u16.txt"), Buffer.from("\ufeff第1章 乙\n\n这是 UTF-16 编码的正文。\n", "utf16le"));
             const out = await mainWin.webContents.executeJavaScript(`(async () => {
               const get = async (p) => {
                 const r = await window.api("/api/book-chapters?path=" + encodeURIComponent(p));
@@ -710,6 +725,10 @@ if (!app.requestSingleInstanceLock()) {
                   提醒: r.warnings ?? [],
                 };
               };
+              const getRaw = async (p) => {
+                const r = await window.api("/api/book-chapters?path=" + encodeURIComponent(p));
+                return { 章: (r.chapters ?? []).map((c) => c.publishTitle + "|" + c.content), 提醒: r.warnings ?? [] };
+              };
               return JSON.stringify({
                 txt: await get(${JSON.stringify(path.join(dir, "单文档", "整本.txt"))}),
                 docx: await get(${JSON.stringify(path.join(dir, "单文档", "整本.docx"))}),
@@ -717,6 +736,9 @@ if (!app.requestSingleInstanceLock()) {
                 flat: await get(${JSON.stringify(path.join(dir, "平铺docx"))}),
                 浏览: (await window.api("/api/browse?path=" + encodeURIComponent(${JSON.stringify(path.join(dir, "平铺docx"))}))).files.map((f) => f.name + (f.legacy ? "(旧版)" : "")),
                 浏览单文档: (await window.api("/api/browse?path=" + encodeURIComponent(${JSON.stringify(path.join(dir, "单文档"))}))).files.map((f) => f.name),
+                编码GBK: await getRaw(${JSON.stringify(path.join(dir, "编码", "gbk.txt"))}),
+                编码UTF16: await getRaw(${JSON.stringify(path.join(dir, "编码", "u16.txt"))}),
+                嵌套正文: (await getRaw(${JSON.stringify(nested)}))["章"],
               });
             })()`);
             const got = JSON.parse(out);
@@ -727,6 +749,9 @@ if (!app.requestSingleInstanceLock()) {
             }
             console.log(`[selftest] 浏览 ${got["浏览"].join(" ")}`);
             console.log(`[selftest] 浏览单文档 ${got["浏览单文档"].join(" ")}`);
+            console.log(`[selftest] 编码GBK 章=${got["编码GBK"]["章"].join(" / ")} 提醒=${got["编码GBK"]["提醒"].join(" ")}`);
+            console.log(`[selftest] 编码UTF16 章=${got["编码UTF16"]["章"].join(" / ")} 提醒=${got["编码UTF16"]["提醒"].join(" ")}`);
+            console.log(`[selftest] 嵌套txt 正文=${got["嵌套正文"].join(" / ")}`);
             const 期望章 = ["书根|第1章 楔子", "甲卷|第2章 甲一", "甲卷|第3章 甲二", "乙卷|第4章 乙一", "乙卷|第5章 尾声"];
             const ok =
               got.txt.single === true &&
@@ -742,7 +767,15 @@ if (!app.requestSingleInstanceLock()) {
               got.flat["提醒"].some((w) => w.includes(".doc")) &&
               got["浏览"].filter((f) => !f.endsWith("(旧版)")).length === 2 &&
               got["浏览"].some((f) => f.endsWith("(旧版)")) &&
-              got["浏览单文档"].join(",") === "整本.docx,整本.md,整本.txt";
+              got["浏览单文档"].join(",") === "整本.docx,整本.md,整本.txt" &&
+              got["编码GBK"]["章"].length === 1 &&
+              got["编码GBK"]["章"][0].includes("这是 GBK 编码的正文。") &&
+              got["编码GBK"]["提醒"].some((w) => w.includes("GBK")) &&
+              got["编码UTF16"]["章"].length === 1 &&
+              got["编码UTF16"]["章"][0].includes("这是 UTF-16 编码的正文。") &&
+              got["编码UTF16"]["提醒"].length === 0 &&
+              got["嵌套正文"].join(",") ===
+                "第1章 正文txt|第一章正文，来自 txt 文件。,第2章 章节txt|第二章正文，章节.txt 兜底名。,第3章 md优先|第三章正文，md 优先。";
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else if (process.env.TOMATO_SELFTEST === "update") {

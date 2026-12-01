@@ -127,13 +127,14 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 
 `listBookChapters(路径)` 一条入口，按路径类型自动分流；`GET /api/book-chapters` 额外回 `single_doc`（是否单文档）和 `warnings`（加载提醒，界面显示在提示里）：
 
-1. **嵌套结构**：`第NN章-标题/` 目录即一章，正文文件优先 `NN-标题.md`
+1. **嵌套结构**：`第NN章-标题/` 目录即一章，正文文件优先 `NN-标题.md`（`.txt`/`.docx` 同认，同名多扩展时 md 优先；`-大纲/场景/人物…` 等辅助文件按后缀排除，md/txt/docx 都排）
 2. **平铺结构**：一文件一章（`FLAT_FILE_RE` = md/txt/docx），卷前缀见上面的 `VOL_PATTERNS`
 3. **单文档**：路径是**文件**时 → `listSingleDocChapters()` 按标题行拆章（txt/md/docx 都行）
 
 **读正文一律走 `readNovelText(file)`**（三处调用点：嵌套、平铺、单文档）：
 
-- `.md/.txt` 直读（去 BOM）；`.docx` 零依赖解析：`zipEntries()`（倒查 EOCD → 中央目录项 → 局部头）+ `zipExtract()`（`zlib.inflateRawSync`）+ `docxToText()`（`</w:p>` → 空行、`<w:br|cr>` → 换行、`<w:tab>` → 空格，其余标签删掉再解实体），只取 `word/document.xml`
+- `.md/.txt` 直读（去 BOM）；**编码自动识别 `decodeTextBuffer()`**：BOM（UTF-8 / UTF-16LE / UTF-16BE）优先 → 严格 UTF-8 → GB18030（兼容 Windows 记事本的 ANSI/GBK/GB2312）；中文小说 txt 常见 GBK，直接按 UTF-8 读会变「�」乱码（曾是这样）。GBK 命中时 `warnLoad()` 一次「已自动转换读取」。`readVolumeMd()` 的 `卷.md` 同用该函数
+- `.docx` 零依赖解析：`zipEntries()`（倒查 EOCD → 中央目录项 → 局部头）+ `zipExtract()`（`zlib.inflateRawSync`）+ `docxToText()`（`</w:p>` → 空行、`<w:br|cr>` → 换行、`<w:tab>` → 空格，其余标签删掉再解实体），只取 `word/document.xml`
 - `.doc`（OLE 旧格式）**不支持**：`DOC_LEGACY_RE` 命中就报「另存为 .docx」，并通过 `warnLoad()` 在目录级提醒（`warnLegacyDocs()`），不要静默跳过
 - 加密 docx（魔数 `D0CF11E0`）报「请先取消密码」
 
@@ -147,7 +148,7 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 
 **界面**：`GET /api/browse` 除 `dirs` 外还回 `files`（`{name, legacy}`）与 `from_file`（传入的是文档路径 → 已改成列它所在目录），前端用 📄 列出可点文档（旧版 .doc 列出来但标 ⚠️ 不可点）；`from_file` 时点「浏览」不再上跳一级，避免离开文档所在目录。`isAuxDoc()` 统一排除 `卷.md`/`目录.md` 与 `-大纲`/`-场景`… 辅助文件（浏览列表与 `listFlatChapters` 都用它，否则 `卷.md` 会被当成一章）。
 
-**自检**：`TOMATO_SELFTEST=docmode` —— 主进程用 `makeDocxBuffer()`（自己写 zip：局部头 + 中央目录 + EOCD，`zlib.deflateRawSync` + CRC32）造真 .docx，验证单文档 txt / docx / md（`## 第N章` 写法）三种拆章结果完全一致、卷归属正确、平铺 docx 可读、旧版 .doc 有提醒、`/api/browse` 的 `files` 能列出文档并把 .doc 标为 legacy。
+**自检**：`TOMATO_SELFTEST=docmode` —— 主进程用 `makeDocxBuffer()`（自己写 zip：局部头 + 中央目录 + EOCD，`zlib.deflateRawSync` + CRC32）造真 .docx，验证单文档 txt / docx / md（`## 第N章` 写法）三种拆章结果完全一致、卷归属正确、平铺 docx 可读、旧版 .doc 有提醒、`/api/browse` 的 `files` 能列出文档并把 .doc 标为 legacy；另验证 **GBK/ANSI 的 txt** 与 **UTF-16LE BOM 的 txt** 能正确读出中文（GBK 那条会带「已自动转换」提醒，UTF-16 不应有提醒）；以及**嵌套章节目录的 .txt 正文**（旁边按名字排更前的 `-大纲.txt` 不能被误选、`章节.txt` 兜底名、md/txt 同名时 md 优先）。
 
 ## 已知坑
 
