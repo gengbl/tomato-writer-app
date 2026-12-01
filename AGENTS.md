@@ -161,6 +161,6 @@ npm run build:exe         # 备用控制台版单文件 exe（bun，需 /tmp/ope
 - 中文文件名会被 GitHub Release 附件名啃坏：`使用说明.md` 作为附件会变成 `default.md`（产物名同理），所以附件一律 ASCII（`tomato-writer-guide.md`）
 - `softprops/action-gh-release` 的 `preremove: true` 清不掉「改名之前」的旧附件（实测 `default.md` 仍在），`build.yml` 里有个「删除不在白名单里的 Release 附件」步骤用 `secrets.GITHUB_TOKEN` 兜底删
 - **electron-builder 在 git tag 上会触发「隐式 publish」**（v26：`Implicit publishing triggered by git tag`），要 GitHub token，CI 步骤里没给 `GH_TOKEN` 就 `⨯ GitHub Personal Access Token is not set` 退出 1——**产物其实已经打完了**，而且 `||` 回退分支会被误报成「签名失败」（v0.1.6 的 build-macos-legacy 就是这么挂的）。CI 里所有 electron-builder 调用必须显式 `--publish never`（npm 脚本 `build:app:*` 没带，`build.yml` 的 build-macos 步骤用 npx 手写了 `--publish never`）
-- 本机 `api.github.com` 匿名访问限流很凶（轮询几次就 403），查 CI 状态要节制次数，或改看网页 HTML / `releases/download/...` 探测（302/200 = 附件在）
+- 本机 `api.github.com` 匿名访问限流很凶（轮询几次就 403），查 CI 状态要节制次数，或改看网页 HTML / `releases/download/...` 探测（302/200 = 附件在）。**GitHub 直连偶发全超时（curl 返回 `000`）时走代理**：`curl -x http://127.0.0.1:7890 -L ...`（实测下载 Release 附件 `guide.md` 走代理 200 直连超时）。git 推送仍是反着来——要 `ProxyCommand=none` 绕开代理
 - `npx electron` 跑 `TOMATO_SELFTEST` 时**退出码不可靠**（断言 FAIL 也可能返回 0），判断结果要看日志里的 `[selftest] 结果：PASS/FAIL` 行
 - `books` 自检会被「启动时已登录 → 主动加载书籍列表」的真实请求覆盖假数据，所以自检里先等 `msg-novels` 出结果再 mock（这是自检竞态，不是应用 bug）
