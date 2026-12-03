@@ -610,9 +610,20 @@ if (!app.requestSingleInstanceLock()) {
                 摘要: $("msg-publish").textContent,
                 日志: [...$("uplog-body").children].some((d) => d.textContent.includes("继续上传全书")),
               };
+              // —— 底部状态栏：悬停按钮显示 title（无 title 显示按钮文字），移开非按钮区域恢复「就绪」——
+              const hover = (el) => el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+              hover($("btn-split"));
+              const 状态栏悬停split = $("statusbar").textContent;
+              hover($("btn-publish"));
+              const 状态栏悬停pub = $("statusbar").textContent;
+              hover($("card-4").querySelector("h2"));
+              const 状态栏移开 = $("statusbar").textContent;
+              const 状态栏按钮无括号 = ["btn-split", "btn-publish-all", "btn-publish", "btn-publish-resume"].every(
+                (id) => !/[（(]/.test($(id).textContent)
+              );
               window.api = origApi;
               window.setRowState = origSetRowState;
-              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传 });
+              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传, 状态栏悬停split, 状态栏悬停pub, 状态栏移开, 状态栏按钮无括号 });
             })()`);
             const got = JSON.parse(out);
             console.log("[selftest] 150ms=" + JSON.stringify(got.s1));
@@ -622,6 +633,7 @@ if (!app.requestSingleInstanceLock()) {
             console.log("[selftest] 状态文案=" + JSON.stringify(got.状态文案));
             console.log("[selftest] 摘要=" + got.摘要);
             console.log("[selftest] 续传=" + JSON.stringify(got.续传));
+            console.log(`[selftest] 状态栏 split="${got.状态栏悬停split}" pub="${got.状态栏悬停pub}" 移开="${got.状态栏移开}" 按钮无括号=${got.状态栏按钮无括号}`);
             const 四分之一 = (n) => n >= 22 && n <= 28;
             const ok =
               got.mid.面板 !== "none" &&
@@ -647,7 +659,12 @@ if (!app.requestSingleInstanceLock()) {
               got.续传.r41完成.includes("✅") &&
               got.续传.r1未动 === true &&
               got.续传.摘要.includes("成功 4 / 5") &&
-              got.续传.日志 === true;
+              got.续传.日志 === true &&
+              // 状态栏：悬停 btn-split 显示其 title、悬停 btn-publish 显示其 title、移开恢复「就绪」、按钮文字无括号
+              got.状态栏悬停split === "成功后生成下方章节总表" &&
+              got.状态栏悬停pub === "逐章提交，遇错即停" &&
+              got.状态栏移开 === "就绪" &&
+              got.状态栏按钮无括号 === true;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else if (process.env.TOMATO_SELFTEST === "docmode") {

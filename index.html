@@ -54,6 +54,8 @@
   .tab { background: transparent; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 7px 14px; cursor: pointer; font-size: 13px; }
   .tab:hover { filter: brightness(1.25); }
   .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  /* 全局状态栏：钉在窗口最底部，悬停功能按钮时显示其说明 */
+  #statusbar { position: fixed; left: 0; right: 0; bottom: 0; background: var(--card); border-top: 1px solid var(--border); color: var(--dim); font-size: 12px; line-height: 1.4; padding: 5px 16px; z-index: 100; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 26px; }
 </style>
 </head>
 <body>
@@ -162,7 +164,7 @@
     </div>
   </div>
   <div class="flex-end">
-    <button id="btn-split">加载章节（成功后生成下方章节总表）</button>
+    <button id="btn-split" title="成功后生成下方章节总表">加载章节</button>
   </div>
   <div class="msg" id="msg-split"></div>
 
@@ -183,9 +185,9 @@
       <button id="btn-vol-plan" class="ghost" title="只预检不改动：看本地卷会怎么对上番茄的卷（同名复用 / 改名 / 新建）">卷对照预检</button>
     </div>
     <div style="display:flex;align-items:center;gap:8px">
-      <button id="btn-publish-all">全书上传（按章节顺序）</button>
-      <button id="btn-publish-resume" title="按发布顺序从第一个「番茄端还没有对应章节」的本地章开始发到结尾；之前已上传的自动跳过（中途失败后续传就用这个）">⏭ 继续上传全书（从第一个未上传章节起）</button>
-      <button id="btn-publish">发布所选章节（逐章提交，遇错即停）</button>
+      <button id="btn-publish-all" title="按章节顺序：书根章节 → 各卷按卷.md 顺序 → 卷内按章号，全部上传">全书上传</button>
+      <button id="btn-publish-resume" title="按发布顺序从第一个「番茄端还没有对应章节」的本地章开始发到结尾；之前已上传的自动跳过（中途失败后续传就用这个）">⏭ 继续上传全书</button>
+      <button id="btn-publish" title="逐章提交，遇错即停">发布所选章节</button>
     </div>
   </div>
   <div class="msg" id="msg-publish"></div>
@@ -228,9 +230,20 @@
   </div>
 </div>
 
+<!-- 底部状态栏：悬停功能按钮时显示说明（title 优先，无 title 显示按钮文字），移开恢复「就绪」 -->
+<div id="statusbar">就绪</div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 function msg(el, text, cls) { el.textContent = text || ""; el.className = "msg" + (cls ? " " + cls : ""); }
+// 状态栏跟随鼠标：事件委托到 document，所有 button（含 tab）都生效，不用逐个绑定
+document.addEventListener("mouseover", (e) => {
+  const sb = $("statusbar");
+  if (!sb) return;
+  const b = e.target && e.target.closest ? e.target.closest("button") : null;
+  const text = b ? ((b.title || b.textContent || "").trim() || "就绪") : "就绪";
+  if (sb.textContent !== text) sb.textContent = text;
+});
 async function api(path, opts) {
   const res = await fetch(path, opts);
   const j = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
