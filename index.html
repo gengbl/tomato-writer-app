@@ -175,6 +175,7 @@
     <div style="flex:0 0 auto;align-self:flex-end"><button id="btn-pub-books" class="ghost">刷新书籍列表</button></div>
     <div><label>是否使用AI（如实申报）</label><select id="pub-ai"><option value="2" selected>否（未使用AI）</option><option value="1">是（使用了AI工具）</option></select></div>
     <div><label>内容检测方法</label><select id="pub-check"><option value="base" selected>仅基础检测（不限次数）</option><option value="full">全面检测（每章限 2 次，有风险将中止）</option></select></div>
+    <div><label title="相邻两章之间等待这么久再提交，防止提交太密被番茄限流；填 0 表示不间隔">上传间隔（秒）</label><input id="pub-gap" type="number" min="0" max="300" step="0.5" value="1" style="width:110px"></div>
   </div>
   <div class="kv" id="pub-summary">已勾选 0 章</div>
   <div class="kv" id="pub-volumes">本地卷：未加载</div>
@@ -188,6 +189,7 @@
       <button id="btn-publish-all" title="按章节顺序：书根章节 → 各卷按卷.md 顺序 → 卷内按章号，全部上传">全书上传</button>
       <button id="btn-publish-resume" title="按发布顺序从第一个「番茄端还没有对应章节」的本地章开始发到结尾；之前已上传的自动跳过（中途失败后续传就用这个）">⏭ 继续上传全书</button>
       <button id="btn-publish" title="逐章提交，遇错即停">发布所选章节</button>
+      <button id="btn-publish-stop" style="display:none;background:#8a3b2f;border-color:#8a3b2f;color:#fff" title="停止本次上传：已经提交的那一章会提交完，后面的章节不再提交；之后可用「继续上传全书」接着发">⏹ 停止上传</button>
     </div>
   </div>
   <div class="msg" id="msg-publish"></div>
@@ -214,9 +216,11 @@
       <tbody></tbody>
     </table>
     <div class="row" id="merged-actions-row" style="display:none;margin-top:8px;gap:8px;flex-wrap:wrap">
+      <button id="btn-mselall" class="ghost" title="点击选中所有章节；再点一次全部取消">全选</button>
       <button id="btn-minvert" class="ghost">反选</button>
       <button id="btn-mdel-sel" style="background:#b3372f;color:#fff;border-color:#b3372f">删除所选章节</button>
       <button id="btn-mdel-all" style="background:#b3372f;color:#fff;border-color:#b3372f">删除所有章节</button>
+      <button id="btn-publish-stop2" style="display:none;background:#8a3b2f;border-color:#8a3b2f;color:#fff" title="停止本次上传：已经提交的那一章会提交完，后面的章节不再提交；之后可用「继续上传全书」接着发">⏹ 停止上传</button>
       <span class="kv" id="m-selcount">已勾选 0 章</span>
     </div>
     <div class="row" id="merged-pager-row" style="display:none;margin-top:6px">
@@ -251,8 +255,14 @@ async function api(path, opts) {
   return j;
 }
 // 流式接口：后端一行一个 JSON 事件（发布进度），边上传边回调，界面实时更新状态与上传日志
-async function apiStream(path, body, onEvent) {
-  const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, stream: 1 }) });
+// opts.signal：AbortController 的 signal——界面点「停止」时中断请求，后端收到断开就不再提交后续章节
+async function apiStream(path, body, onEvent, opts = {}) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, stream: 1 }),
+    signal: opts.signal,
+  });
   const ctype = res.headers.get("content-type") || "";
   if (!ctype.includes("ndjson")) {
     // 后端不按流式回（旧版/参数错）→ 按普通 JSON 处理，结果一次性回调
@@ -507,7 +517,7 @@ $("btn-login-cancel").onclick = async () => {
 
 // ② 书籍列表（同时同步第 4 步「目标书籍」单选列表）
 let novels = [];
-// —— 界面选项记忆（web-state.json）：AI 申报/检测方法/下载模式与格式与目录/目标书，下次启动自动回填 ——
+// —— 界面选项记忆（web-state.json）：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔，下次启动自动回填 ——
 // var + 顶层函数：控制台自检可在页面里直接驱动（uiPrefs/loadUiPrefs 挂 window）
 var uiPrefs = {};
 function applyUiPrefs() {
@@ -515,6 +525,13 @@ function applyUiPrefs() {
   if (uiPrefs.check_type) $("pub-check").value = uiPrefs.check_type;
   if (uiPrefs.dl_mode) $("dl-mode").value = uiPrefs.dl_mode;
   if (uiPrefs.dl_format) $("dl-format").value = uiPrefs.dl_format;
+  if (uiPrefs.pub_gap !== undefined && uiPrefs.pub_gap !== "") $("pub-gap").value = uiPrefs.pub_gap; // 上传间隔（秒）回填
+}
+// 上传间隔：界面上是秒（可为 0.5 这种），非法输入回落到默认 1 秒；上限 300 秒防止误填巨大值
+function gapValue() {
+  const n = Number($("pub-gap").value);
+  if (!Number.isFinite(n) || $("pub-gap").value === "") return 1;
+  return Math.min(300, Math.max(0, n));
 }
 function saveUiPref(k, v) {
   uiPrefs[k] = v; // 本会话内即时生效（如下次下载的默认目录）
@@ -527,7 +544,7 @@ async function loadUiPrefs() {
   } catch { /* 拿不到就用默认值 */ }
   applyUiPrefs();
 }
-for (const [id, key] of [["pub-ai", "use_ai"], ["pub-check", "check_type"], ["dl-mode", "dl_mode"], ["dl-format", "dl_format"], ["pub-book", "pub_book"]])
+for (const [id, key] of [["pub-ai", "use_ai"], ["pub-check", "check_type"], ["dl-mode", "dl_mode"], ["dl-format", "dl_format"], ["pub-book", "pub_book"], ["pub-gap", "pub_gap"]])
   $(id).addEventListener("change", () => saveUiPref(key, $(id).value));
 
 async function loadNovels(showTable = true) {
@@ -872,11 +889,14 @@ $("bk-dir").onchange = () => saveBookDir($("bk-dir").value);
 // itemRows：与 items 同序的章节总表行，用来边上传边更新「状态」列并把当前页跟到正在上传的章节
 // skipCount：resume 模式跳过的开头章数，仅用于确认框/日志措辞
 let publishing = false;
+let pubAbort = null; // 本次上传的 AbortController：点「⏹ 停止上传」时中断请求，后端发现断开就不再提交后续章节
 async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
   const useAi = $("pub-ai").value;
   const checkType = $("pub-check").value;
   const aiText = useAi === "1" ? "是（使用了AI工具）" : "否（未使用AI）";
   const chkText = checkType === "full" ? "全面检测（有风险将中止发布）" : "仅基础检测";
+  const gapSec = gapValue(); // 相邻两章之间的等待秒数（界面可配，默认 1 秒，记忆在 web-state.json）
+  const gapText = items.length > 1 ? `\n上传间隔：每章之间 ${gapSec} 秒` : "";
   const nUpd = items.filter((x) => x.item_id).length;
   const nNew = items.length - nUpd;
   const split = nUpd && nNew ? `（${nUpd} 章更新已有 / ${nNew} 章全新上传）` : nUpd ? `（均为更新已有章节）` : "";
@@ -900,11 +920,16 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
         : `确认向《${pubName}》发布所选 ${items.length} 章${split}？`;
   const shown = items.slice(0, 15).map((x) => "· " + x.title).join("\n");
   const more = items.length > 15 ? `\n… 等共 ${items.length} 章` : "";
-  if (!confirm(`${head}\n是否使用AI申报：${aiText}\n内容检测方法：${chkText}${volText}\n${shown}${more}`)) return;
+  if (!confirm(`${head}\n是否使用AI申报：${aiText}\n内容检测方法：${chkText}${gapText}${volText}\n${shown}${more}`)) return;
   publishing = true;
   $("btn-publish").disabled = true;
   $("btn-publish-all").disabled = true;
   $("btn-publish-resume").disabled = true;
+  // 停止按钮只在上传进行中显示（两处：发布按钮行 + 章节总表操作行）；curRow 记下正在提交的那一行（中断时结果未知，标一下让刷新去纠正）
+  pubAbort = new AbortController();
+  let userStopped = false;
+  let curRow = null;
+  setStopBtns(true);
   const chk = (x) => {
     const parts = [];
     const b = x.checks?.base, f = x.checks?.full;
@@ -914,17 +939,19 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
   };
   const total = items.length;
   openUplog();
-  uplog(`▶ ${mode === "all" ? "全书上传" : mode === "resume" ? `继续上传全书（跳过已上传的 ${skipCount} 章）` : mode === "one" ? "单章上传" : "上传所选"}共 ${total} 章 · ${new Date().toLocaleTimeString()} · AI申报：${aiText} · ${chkText}`, "warn");
+  uplog(`▶ ${mode === "all" ? "全书上传" : mode === "resume" ? `继续上传全书（跳过已上传的 ${skipCount} 章）` : mode === "one" ? "单章上传" : "上传所选"}共 ${total} 章 · ${new Date().toLocaleTimeString()} · AI申报：${aiText} · ${chkText}${total > 1 ? ` · 间隔 ${gapSec} 秒/章` : ""}`, "warn");
   msg($("msg-publish"), `发布中 0/${total}（逐章提交，状态列与下方上传日志实时更新）…`, "warn");
   let okCount = 0;
   let failCount = 0;
   const onEvent = (ev) => {
     if (ev.type === "log") { uplog(`ℹ️ ${ev.text}`); return; }
     if (ev.type === "start") { uplog(`已连上番茄，开始逐章上传（番茄按提交顺序追加章节）`); return; }
+    if (ev.type === "done") { if (ev.stopped) userStopped = true; return; } // 后端告知：这次是被停止的
     if (ev.type !== "chap") return;
     const row = itemRows[ev.i];
     const tag = `${ev.i + 1}/${total}`;
     if (ev.action === "start") {
+      curRow = row || null;
       if (row) {
         setRowState(row, "warn", "⏳ 上传中…");
         followRowPage(row); // 当前页跟到正在上传的章节
@@ -932,6 +959,7 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
       uplog(`… ${tag} ${ev.title}：提交中`);
       return;
     }
+    curRow = null; // 这一章已出结果
     if (ev.ok) okCount++;
     else failCount++;
     uplog(`${ev.ok ? "✅" : "❌"} ${tag} ${ev.title}（${ev.updated ? "已更新" : ev.ok ? "新发布" : "失败"}${ev.volume ? ` · 卷「${ev.volume}」` : ""}${ev.itemId ? `，item_id=${ev.itemId}` : ""}）${ev.ok ? "" : `：${ev.error}`}${chk(ev)}`, ev.ok ? "ok" : "err");
@@ -939,26 +967,63 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
     msg($("msg-publish"), `发布中 ${okCount + failCount}/${total}（成功 ${okCount} / 失败 ${failCount}）…`, failCount ? "err" : "warn");
   };
   try {
-    await apiStream("/api/publish", { book_id: bookId, items, use_ai: Number(useAi), check_type: checkType }, onEvent);
+    await apiStream("/api/publish", { book_id: bookId, items, use_ai: Number(useAi), check_type: checkType, gap_sec: gapSec }, onEvent, { signal: pubAbort.signal });
   } catch (e) {
-    failCount++;
-    uplog(`❌ 中断：${e.message}`, "err");
+    if (e && e.name === "AbortError") {
+      userStopped = true;
+      uplog("⏹ 已停止：不再提交后续章节（已提交出去的那一章不受影响）", "warn");
+    } else {
+      failCount++;
+      uplog(`❌ 中断：${e.message}`, "err");
+    }
   }
+  if (curRow) setRowState(curRow, "warn", "⏸ 已中断"); // 被停下时正在提交的那一章：结果未知，等下面刷新番茄端列表来纠正
+  const notSent = total - okCount - failCount;
   const allOk = failCount === 0 && okCount === total;
-  uplog(`■ 结束：成功 ${okCount} / ${total}${allOk ? "" : "，已停止（遇错即停），可处理后重试剩余章节"}`, allOk ? "ok" : "err");
+  uplog(
+    `■ 结束：成功 ${okCount} / ${total}${allOk ? "" : userStopped ? `，已停止（后续 ${notSent} 章未提交）` : "，已停止（遇错即停），可处理后重试剩余章节"}`,
+    allOk ? "ok" : "err"
+  );
   msg(
     $("msg-publish"),
     allOk
       ? `✅ 全部 ${total} 章完成（详见下方「上传日志」，可清除 / 关闭）`
+      : userStopped
+      ? `⏹ 已停止：成功 ${okCount} / ${total} 章，后续 ${notSent} 章未提交（要接着发用「⏭ 继续上传全书」）`
       : `⚠️ 成功 ${okCount} / ${total} 章，失败 ${failCount} 章（遇错即停）：详见下方「上传日志」，处理后重试剩余章节`,
     allOk ? "ok" : "err"
   );
   if (bookId) loadRemoteChapters(bookId, { keepPage: true, keepSel: true }); // 只刷新章节状态：保留当前页与勾选
   publishing = false;
+  pubAbort = null;
+  setStopBtns(false);
   $("btn-publish").disabled = false;
   $("btn-publish-all").disabled = false;
   $("btn-publish-resume").disabled = false;
 }
+// 点「⏹ 停止上传」：中断请求让后端停手。已经发出去的那一次番茄提交收不回来，所以只保证「后续章节不再提交」。
+// 两个停止按钮（发布按钮行 btn-publish-stop + 章节总表操作行 btn-publish-stop2）共用这套逻辑
+const STOP_BTN_IDS = ["btn-publish-stop", "btn-publish-stop2"];
+function setStopBtns(visible) {
+  for (const id of STOP_BTN_IDS) {
+    const b = $(id);
+    b.style.display = visible ? "" : "none";
+    b.disabled = !visible;
+    b.textContent = "⏹ 停止上传";
+  }
+}
+function stopPublish() {
+  if (!publishing || !pubAbort) return;
+  for (const id of STOP_BTN_IDS) {
+    const b = $(id);
+    b.disabled = true;
+    b.textContent = "⏳ 正在停止…";
+  }
+  msg($("msg-publish"), "⏹ 正在停止：不再提交后续章节…", "warn");
+  uplog("⏹ 收到停止请求：等当前这一章收尾后不再继续", "warn");
+  pubAbort.abort();
+}
+for (const id of STOP_BTN_IDS) $(id).onclick = stopPublish;
 $("btn-publish").onclick = async () => {
   const bookId = $("pub-book").value;
   if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
@@ -1093,6 +1158,13 @@ function rowItem(row) {
 function updateMSelCount() {
   $("pub-summary").textContent = `已勾选 ${mSelSet.size} 章`;
   $("m-selcount").textContent = `已勾选 ${mSelSet.size} 章`;
+  // 全选按钮文字随状态切换：全勾 → 「取消全选」，否则「全选」
+  const btn = $("btn-mselall");
+  if (btn) {
+    const all = mergedRows.length > 0 && mergedRows.every((r) => mSelSet.has(r.key));
+    btn.textContent = all ? "取消全选" : "全选";
+    btn.title = all ? "点击取消选中所有章节" : "点击选中所有章节；再点一次全部取消";
+  }
 }
 function renderMerged() {
   const tb = $("tbl-merged").querySelector("tbody");
@@ -1179,6 +1251,13 @@ $("tbl-merged").addEventListener("change", (e) => {
   else mSelSet.delete(ck.dataset.key);
   updateMSelCount();
 });
+// 全选/取消全选切换：作用于整本书全部行（跨页），与反选同一套 mSelSet
+$("btn-mselall").onclick = () => {
+  const all = mergedRows.length > 0 && mergedRows.every((r) => mSelSet.has(r.key));
+  if (all) mSelSet.clear();
+  else mergedRows.forEach((r) => mSelSet.add(r.key));
+  renderMerged();
+};
 // 反选：作用于整本书全部行（跨页）
 $("btn-minvert").onclick = () => { mergedRows.forEach((r) => { if (mSelSet.has(r.key)) mSelSet.delete(r.key); else mSelSet.add(r.key); }); renderMerged(); };
 // 每行按钮：上传/更新（同一按钮，按远端是否存在自动走 new/update）/ 删除

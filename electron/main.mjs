@@ -488,6 +488,12 @@ if (!app.requestSingleInstanceLock()) {
               renderMerged();
               $("pub-book").innerHTML = '<option value="9">测试书</option>';
               $("pub-book").value = "9";
+              // 全选按钮：初始全勾→文字「取消全选」；点一下全不勾→「全选」；再点一下恢复全勾
+              const selAll初始 = $("btn-mselall").textContent;
+              $("btn-mselall").click();
+              const selAll取消 = mSelSet.size === 0 && $("btn-mselall").textContent === "全选";
+              $("btn-mselall").click();
+              const selAll恢复 = mSelSet.size === chapters.length && $("btn-mselall").textContent === "取消全选";
               clearUplog();
               const origApi = window.api;
               const origFetch = window.fetch;
@@ -508,15 +514,29 @@ if (!app.requestSingleInstanceLock()) {
                 stateSeen.add(text);
                 return origSetRowState(row, kind, text);
               };
+              let 收到signal = false; // 前端有没有把 AbortController 的 signal 传下来（停止按钮的通路）
               const fakeFetch = (path, opts) => {
                 if (!String(path).startsWith("/api/publish")) return origFetch(path, opts);
                 const body = JSON.parse(opts.body);
                 pubLast = body;
+                const stopper = { aborted: false }; // 每次请求各自记「是否被停止」
+                if (opts && opts.signal) {
+                  收到signal = true;
+                  if (opts.signal.aborted) stopper.aborted = true;
+                  else opts.signal.addEventListener("abort", () => (stopper.aborted = true));
+                }
                 const n = (body.items || []).length;
                 const titleOf = (i) => (body.items[i] && body.items[i].title) || "第" + (i + 1) + "章";
                 let k = 0;
+                let sentDone = false;
                 const enc = new TextEncoder();
                 const next = () => {
+                  if (stopper.aborted) {
+                    // 模拟后端「收到停止 → 收尾 done 事件后断开」
+                    if (sentDone) return null;
+                    sentDone = true;
+                    return JSON.stringify({ type: "done", results: [], stopped: true });
+                  }
                   if (k > n * 2) return null;
                   if (k === 0) { k++; return JSON.stringify({ type: "start", total: n }); }
                   const j = k - 1;
@@ -565,12 +585,14 @@ if (!app.requestSingleInstanceLock()) {
                 面板: getComputedStyle($("uplog-panel")).display,
                 高度比: Math.round(($("uplog-body").clientHeight / window.innerHeight) * 100),
               });
+              $("pub-gap").value = "2"; // 上传间隔（秒）：界面配置应原样带给后端
               const p = $("btn-publish-all").onclick();
               await new Promise((r) => setTimeout(r, 150));
               const s1 = snap();
               await new Promise((r) => setTimeout(r, 350));
               const mid = snap();
               await p;
+              const 间隔秒 = pubLast.gap_sec; // 全书上传带过去的间隔
               await new Promise((r) => setTimeout(r, 250)); // 发布结束后服务端会自动刷新一次（只刷状态、保留当前页）
               const after = snap();
               const 勾选 = mSelSet.size;
@@ -597,6 +619,7 @@ if (!app.requestSingleInstanceLock()) {
               const rowOf = (li) => mergedTrByKey.get(mergedRows.find((r) => r.localIdx === li).key);
               const cellOf = (li) => ((rowOf(li).children[4] || {}).textContent || "").trim();
               const r1前 = cellOf(0);
+              $("pub-gap").value = ""; // 间隔清空 → 应回落到默认 1 秒
               const p2 = $("btn-publish-resume").onclick();
               await new Promise((r) => setTimeout(r, 120));
               const 续传中 = { r41: cellOf(40), r1: cellOf(0) };
@@ -608,7 +631,33 @@ if (!app.requestSingleInstanceLock()) {
                 r41完成: cellOf(40),
                 r1未动: 续传中.r1 === r1前,
                 摘要: $("msg-publish").textContent,
+                间隔秒: pubLast.gap_sec,
                 日志: [...$("uplog-body").children].some((d) => d.textContent.includes("继续上传全书")),
+              };
+              // —— 停止按钮：上传进行中点「⏹ 停止上传」→ 后续章节不再提交 ——
+              clearUplog();
+              const rowKeep = rowOf(19); // 第 20 章：停在第 1 页时它一定还没轮到
+              const cellKeep前 = (rowKeep.children[4] || {}).textContent || "";
+              const p3 = $("btn-publish-all").onclick();
+              await new Promise((r) => setTimeout(r, 120));
+              const 停止按钮显示中 = getComputedStyle($("btn-publish-stop")).display;
+              const 停止2显示中 = getComputedStyle($("btn-publish-stop2")).display; // 章节总表操作行的第二个停止按钮
+              const 已上传中 = cells().filter((t) => t.includes("已上传")).length;
+              $("btn-publish-stop2").click(); // 点新加的第二个按钮，验证它也能停
+              await p3;
+              const 停止 = {
+                进行中显示: 停止按钮显示中,
+                进行中显示2: 停止2显示中,
+                收到signal: 收到signal,
+                已上传中,
+                摘要: $("msg-publish").textContent,
+                未提交数: Number(($("msg-publish").textContent.match(/后续 ([0-9]+) 章未提交/) || [])[1] || -1), // 摘要里「后续 N 章未提交」的 N（注入脚本里别用 \d，模板串会吞反斜杠）
+                日志: [...$("uplog-body").children].some((d) => d.textContent.includes("收到停止请求")),
+                结束后显示: getComputedStyle($("btn-publish-stop")).display,
+                结束后显示2: getComputedStyle($("btn-publish-stop2")).display,
+                按钮文字: $("btn-publish-stop").textContent,
+                按钮文字2: $("btn-publish-stop2").textContent,
+                未轮到的行未动: ((rowOf(19).children[4] || {}).textContent || "") === cellKeep前,
               };
               // —— 底部状态栏：悬停按钮显示 title（无 title 显示按钮文字），移开非按钮区域恢复「就绪」——
               const hover = (el) => el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
@@ -618,12 +667,12 @@ if (!app.requestSingleInstanceLock()) {
               const 状态栏悬停pub = $("statusbar").textContent;
               hover($("card-4").querySelector("h2"));
               const 状态栏移开 = $("statusbar").textContent;
-              const 状态栏按钮无括号 = ["btn-split", "btn-publish-all", "btn-publish", "btn-publish-resume"].every(
+              const 状态栏按钮无括号 = ["btn-split", "btn-publish-all", "btn-publish", "btn-publish-resume", "btn-publish-stop", "btn-publish-stop2"].every(
                 (id) => !/[（(]/.test($(id).textContent)
               );
               window.api = origApi;
               window.setRowState = origSetRowState;
-              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传, 状态栏悬停split, 状态栏悬停pub, 状态栏移开, 状态栏按钮无括号 });
+              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 间隔秒, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传, 停止, 收到signal, 状态栏悬停split, 状态栏悬停pub, 状态栏移开, 状态栏按钮无括号, selAll初始, selAll取消, selAll恢复 });
             })()`);
             const got = JSON.parse(out);
             console.log("[selftest] 150ms=" + JSON.stringify(got.s1));
@@ -633,6 +682,8 @@ if (!app.requestSingleInstanceLock()) {
             console.log("[selftest] 状态文案=" + JSON.stringify(got.状态文案));
             console.log("[selftest] 摘要=" + got.摘要);
             console.log("[selftest] 续传=" + JSON.stringify(got.续传));
+            console.log(`[selftest] 上传间隔 全书=${got.间隔秒}s 续传(空输入回落)=${got.续传.间隔秒}s`);
+            console.log("[selftest] 停止=" + JSON.stringify(got.停止));
             console.log(`[selftest] 状态栏 split="${got.状态栏悬停split}" pub="${got.状态栏悬停pub}" 移开="${got.状态栏移开}" 按钮无括号=${got.状态栏按钮无括号}`);
             const 四分之一 = (n) => n >= 22 && n <= 28;
             const ok =
@@ -660,11 +711,31 @@ if (!app.requestSingleInstanceLock()) {
               got.续传.r1未动 === true &&
               got.续传.摘要.includes("成功 4 / 5") &&
               got.续传.日志 === true &&
+              // 上传间隔：界面填 2 秒 → 请求体 gap_sec=2；清空 → 回落默认 1 秒
+              got.间隔秒 === 2 &&
+              got.续传.间隔秒 === 1 &&
+              // 停止上传：进行中两个按钮都可见、signal 传到 fetch（点的是第二个按钮）、停止后措辞正确、两处按钮复位、确实没把剩下的章发完
+              got.停止.进行中显示 !== "none" &&
+              got.停止.进行中显示2 !== "none" &&
+              got.停止.收到signal === true &&
+              got.停止.已上传中 > 0 &&
+              got.停止.摘要.includes("已停止") &&
+              got.停止.未提交数 >= 30 &&
+              got.停止.日志 === true &&
+              got.停止.结束后显示 === "none" &&
+              got.停止.结束后显示2 === "none" &&
+              got.停止.按钮文字 === "⏹ 停止上传" &&
+              got.停止.按钮文字2 === "⏹ 停止上传" &&
+              got.停止.未轮到的行未动 === true &&
               // 状态栏：悬停 btn-split 显示其 title、悬停 btn-publish 显示其 title、移开恢复「就绪」、按钮文字无括号
               got.状态栏悬停split === "成功后生成下方章节总表" &&
               got.状态栏悬停pub === "逐章提交，遇错即停" &&
               got.状态栏移开 === "就绪" &&
-              got.状态栏按钮无括号 === true;
+              got.状态栏按钮无括号 === true &&
+              // 全选按钮：初始全勾→「取消全选」；点一下全不勾→「全选」；再点一下恢复全勾→「取消全选」
+              got.selAll初始 === "取消全选" &&
+              got.selAll取消 === true &&
+              got.selAll恢复 === true;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else if (process.env.TOMATO_SELFTEST === "docmode") {
@@ -1003,7 +1074,7 @@ if (!app.requestSingleInstanceLock()) {
               window.api = async (p, o) => {
                 if (String(p).startsWith("/api/prefs")) {
                   if (o && o.method === "POST") { posts.push(JSON.parse(o.body)); return { ok: true }; }
-                  return { ok: true, prefs: { use_ai: "1", check_type: "full", dl_mode: "single", dl_format: "docx" } };
+                  return { ok: true, prefs: { use_ai: "1", check_type: "full", dl_mode: "single", dl_format: "docx", pub_gap: "2.5" } };
                 }
                 return origApi(p, o);
               };
@@ -1013,28 +1084,35 @@ if (!app.requestSingleInstanceLock()) {
               r.记忆检测回填 = $("pub-check").value === "full";
               r.记忆模式回填 = $("dl-mode").value === "single";
               r.记忆格式回填 = $("dl-format").value === "docx";
+              r.记忆间隔回填 = $("pub-gap").value === "2.5"; // 上传间隔（秒）也走同一套记忆
               $("pub-ai").value = "2";
               $("pub-ai").dispatchEvent(new Event("change"));
               $("dl-format").value = "txt";
               $("dl-format").dispatchEvent(new Event("change"));
+              $("pub-gap").value = "0.5";
+              $("pub-gap").dispatchEvent(new Event("change"));
               await sleep(80);
               r.改AI即存 = posts.some((x) => x.use_ai === "2");
               r.改格式即存 = posts.some((x) => x.dl_format === "txt");
+              r.改间隔即存 = posts.some((x) => x.pub_gap === "0.5");
+              r.间隔默认一秒 = (document.getElementById("pub-gap").defaultValue || "") === "1"; // 没记忆时界面上就是 1 秒
               // 真后端往返（测完把原值写回，不污染真实记忆）；垃圾键应被白名单挡掉
               window.api = origApi;
               const before = await fetch("/api/prefs").then((x) => x.json()).catch(() => null);
-              const p1 = await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: "full", junk: "x" }) }).then((x) => x.json()).catch(() => null);
+              const p1 = await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: "full", pub_gap: "3", junk: "x" }) }).then((x) => x.json()).catch(() => null);
               const after = await fetch("/api/prefs").then((x) => x.json()).catch(() => null);
               r.后端往返 = Boolean(p1 && p1.ok === true && after && after.prefs && after.prefs.check_type === "full");
+              r.后端间隔往返 = Boolean(after && after.prefs && after.prefs.pub_gap === "3"); // pub_gap 必须在白名单里
               r.白名单挡垃圾键 = Boolean(after && after.prefs && after.prefs.junk === undefined);
-              await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: (before && before.prefs && before.prefs.check_type) || "base" }) }).catch(() => {});
+              await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: (before && before.prefs && before.prefs.check_type) || "base", pub_gap: (before && before.prefs && before.prefs.pub_gap) || "1" }) }).catch(() => {});
               return JSON.stringify(r);
             })()`);
             const got = JSON.parse(out);
             for (const [k, v] of Object.entries(got)) console.log(`[selftest] ${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
             const ok =
               got.记忆AI回填 === true && got.记忆检测回填 === true && got.记忆模式回填 === true && got.记忆格式回填 === true &&
-              got.改AI即存 === true && got.改格式即存 === true &&
+              got.记忆间隔回填 === true && got.间隔默认一秒 === true &&
+              got.改AI即存 === true && got.改格式即存 === true && got.改间隔即存 === true &&
               got.后端往返 === true && got.白名单挡垃圾键 === true;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);

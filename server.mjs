@@ -556,6 +556,20 @@ function stripChapterPrefix(title) {
     .trim();
 }
 
+// 从卷名里提取卷号（排序用）：「第一卷」「第2卷」「2卷」「Vol.2」「卷三」→ 数字；解析不出 → null。
+// 中文卷名按 localeCompare("zh") 是拼音序（二 er < 三 sān < 十 shí < 一 yī），「第一卷」会排到最后，
+// 所以卷排序必须先走这里拿数字，localeCompare 只做最后兜底。
+function volNumOf(name) {
+  const s = String(name ?? "");
+  let m = s.match(/第\s*([0-9]{1,3}|[零一二三四五六七八九十百两]{1,4})\s*卷/)
+    || s.match(/^([0-9]{1,3}|[零一二三四五六七八九十百两]{1,4})\s*卷/)
+    || s.match(/^卷\s*([0-9]{1,3}|[零一二三四五六七八九十百两]{1,4})/)
+    || s.match(/^vol\.?\s*([0-9]{1,3})/i);
+  if (!m) return null;
+  const n = cnToNum(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 // 章节标题的「去序号」形态（第N章/N节 前缀都剥掉 + 去空白）：
 // 本地与番茄章节对齐用 —— 卷模式下发布标题会按全书连续编号，去掉序号后仍能对上番茄上已有的旧标题
 const CHAPTER_NUM_PREFIX_RE = /^第?\s*[0-9零一二三四五六七八九十百两]+\s*[章节回]\s*[·:：\-—.、\s　]*/;
@@ -835,19 +849,24 @@ function listFlatChapters(bookDir) {
       content,
     });
   }
-  // 有卷：按「卷的顺序（卷.md 顺序 / 卷号）→ 卷内章号」排；无卷：仍按章节序号排（原行为）
+  // 有卷：按「卷的顺序（卷.md 顺序 → 卷号数字 → 拼音兜底）→ 卷内章号」排；无卷：仍按章节序号排（原行为）
+  // 注意：未声明的卷不能按「出现顺序」认领 rank——files 初始排序是 localeCompare("zh") 拼音序，
+  // 「第一卷/第二卷/第十卷」会排成 二<三<十<一，导致卷顺序错乱（上传顺序=阅读顺序，错了就全乱）。
   const volOrder = new Map();
   if (out.some((c) => c.vol)) {
     mdVolumes.forEach((v, i) => volOrder.set(v.name, i + 1));
     let extra = mdVolumes.length;
-    for (const c of out) {
-      if (c.vol && !volOrder.has(c.vol)) volOrder.set(c.vol, ++extra);
-    }
+    const undeclared = [...new Set(out.map((c) => c.vol).filter((v) => v && !volOrder.has(v)))];
+    undeclared.sort(
+      (a, b) =>
+        (volNumOf(a) ?? Infinity) - (volNumOf(b) ?? Infinity) ||
+        a.localeCompare(b, "zh", { numeric: true, sensitivity: "base" })
+    );
+    for (const v of undeclared) volOrder.set(v, ++extra);
     out.sort(
       (a, b) =>
         (a.vol ? 1 : 0) - (b.vol ? 1 : 0) ||
         (volOrder.get(a.vol) ?? 0) - (volOrder.get(b.vol) ?? 0) ||
-        (a.vol ?? "").localeCompare(b.vol ?? "", "zh") ||
         a.num - b.num
     );
   } else {
@@ -1013,10 +1032,12 @@ function safeFileName(name, fallback = "章节") {
   return (s || fallback).slice(0, 120);
 }
 
-// 从章节标题解析「第N章/回」编号（下载排序用；解析不到回 NaN）
+// 从章节标题解析「第N章/回」编号（下载排序用；解析不到回 NaN）。阿拉伯与中文数字都认（第一章 = 1）
 const chapterNumOf = (title) => {
-  const m = String(title ?? "").match(/第\s*([0-9]{1,4})\s*[章回]/);
-  return m ? Number(m[1]) : NaN;
+  const m = String(title ?? "").match(/第\s*([0-9]{1,4}|[零一二三四五六七八九十百两]{1,4})\s*[章回]/);
+  if (!m) return NaN;
+  const n = cnToNum(m[1]);
+  return Number.isFinite(n) ? n : NaN;
 };
 
 // ---------- .docx 生成（零依赖）：手写 store 法 zip（不压缩，文本量小无所谓）+ 最小 OOXML 三件套 ----------
@@ -1384,13 +1405,16 @@ function listBookChapters(bookDir) {
   };
   scan(bookDir, null);
   // 顺序规则（用户定的）：书根章节 → 各卷按 卷.md 的「顺序」 → 卷内按章号
+  // 无 卷.md 声明时不能直接 localeCompare("zh")——中文卷名是拼音序（二 er < 三 sān < 十 shí < 一 yī），
+  // 「第一卷」会排到最后；先按卷名里解析出的卷号数字排，拼音只做最后兜底
   const volRank = new Map(readVolumeMd(bookDir).volumes.map((v, i) => [v.name, i + 1]));
   const rank = (vol) => (vol ? (volRank.get(vol) ?? volRank.size + 1) : 0);
   found.sort(
     (a, b) =>
       (a.vol ? 1 : 0) - (b.vol ? 1 : 0) ||
       rank(a.vol) - rank(b.vol) ||
-      (a.vol ?? "").localeCompare(b.vol ?? "", "zh") ||
+      (volNumOf(a.vol) ?? Infinity) - (volNumOf(b.vol) ?? Infinity) ||
+      (a.vol ?? "").localeCompare(b.vol ?? "", "zh", { numeric: true, sensitivity: "base" }) ||
       a.num - b.num
   );
   // 有卷时发布标题按全书顺序连续编号（番茄的 chapter_index 就是跨卷连续的，
@@ -1426,6 +1450,9 @@ async function preAudit(itemId, html, type) {
   const risks = Array.isArray(r.risk_texts) ? r.risk_texts.filter((x) => x && x.text) : [];
   return { risks };
 }
+
+// 通用等待：连续请求之间稍作间隔（下载章节 120ms、上传章节按界面配的 gap_sec），两条链共用
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- HTTP 路由 ----------
 
@@ -1616,7 +1643,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // 界面选项记忆（用户要求：AI 申报/检测方法/下载模式与格式与目录/目标书 下次启动自动回填）：
+      // 界面选项记忆（用户要求：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔 下次启动自动回填）：
       // 与书目录同一个 web-state.json；只收白名单键，前端启动时 GET 回填、控件 change 时 POST。
       case "GET /api/prefs": {
         json(res, 200, { ok: true, prefs: loadState() });
@@ -1625,7 +1652,7 @@ const server = http.createServer(async (req, res) => {
       case "POST /api/prefs": {
         const body = await readBody(req);
         const patch = {};
-        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book"]) {
+        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book", "pub_gap"]) {
           const v = body[k];
           if (v !== undefined && v !== null && v !== "") patch[k] = String(v);
         }
@@ -1860,7 +1887,6 @@ const server = http.createServer(async (req, res) => {
         }
         const singleName = safeFileName(bookName || "全书章节") + `.${ext}`;
         emit({ type: "start", total: items.length, dir, mode });
-        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const used = new Set();
         let count = 0;
         let failed = 0;
@@ -1957,6 +1983,14 @@ const server = http.createServer(async (req, res) => {
           if (useAi !== 1 && useAi !== 2) throw new TomatoApiError(-2, "use_ai 只能是 1（是）或 2（否）");
         }
         const checkType = body.check_type === "full" ? "full" : "base";
+        // 连续上传的章节间隔（秒）：界面上可配（默认 1 秒，0 = 不间隔），记忆在 web-state.json 的 pub_gap
+        let gapSec = 1;
+        if (body.gap_sec !== undefined && body.gap_sec !== null && body.gap_sec !== "") {
+          gapSec = Number(body.gap_sec);
+          if (!Number.isFinite(gapSec)) throw new TomatoApiError(-2, "gap_sec 必须是数字（秒）");
+          gapSec = Math.min(300, Math.max(0, gapSec)); // 上限兜底，防误填巨大值把上传卡死
+        }
+        const gapMs = Math.round(gapSec * 1000);
         // stream=1 → 逐章回推进度（NDJSON，一行一个事件），界面据此实时更新状态与日志窗口；不带 stream 时行为不变（一次性回 results）
         const streaming = Boolean(body.stream);
         if (streaming)
@@ -1970,6 +2004,20 @@ const server = http.createServer(async (req, res) => {
           }
         };
         const results = [];
+        // 停止上传：界面点「⏹ 停止上传」会中断这个请求；客户端一断开就置位，后续章节不再提交
+        // （已经发出去的那一次番茄提交收不回来，所以措辞是「当前这一章会提交完」）
+        let stopped = false;
+        req.on("aborted", () => { stopped = true; });
+        res.on("close", () => { if (!res.writableEnded) stopped = true; });
+        // 章间隔分段睡：间隔配到几十秒也能一键停下，不用等睡完
+        const gapSleep = async (ms) => {
+          let left = ms;
+          while (left > 0 && !stopped) {
+            const step = Math.min(200, left);
+            await sleep(step);
+            left -= step;
+          }
+        };
         // 卷模式：item 可带 local_volume（本地卷名；空 = 不带卷，落番茄默认卷）。
         // 先把本地卷和番茄卷对照好（同名复用 / 按位置认领并改名成本地卷名 / 缺的建卷），再逐卷发布
         const localNames = [];
@@ -2010,8 +2058,9 @@ const server = http.createServer(async (req, res) => {
           results.push(r);
           emit({ type: "chap", i: idx, total: items.length, title: r.title, ok: r.ok, updated: r.updated, volume: r.volume, error: r.error, checks: r.checks });
         };
-        emit({ type: "start", total: items.length });
+        emit({ type: "start", total: items.length, gap_ms: gapMs });
         for (let idx = 0; idx < items.length; idx++) {
+          if (stopped) break; // 已停止：后续章节不再提交（番茄只能追加，中断后用「继续上传全书」接着发）
           const it = items[idx];
           emit({ type: "chap", i: idx, total: items.length, title: it.title, action: "start" });
           try {
@@ -2123,11 +2172,13 @@ const server = http.createServer(async (req, res) => {
             pushResult(idx, { title: it.title, ok: false, error: e.message, code: e.code });
             break; // 遇错即停，避免半截状态
           }
+          if (idx < items.length - 1) await gapSleep(gapMs); // 章间隔：界面配置的秒数（默认 1 秒），别把番茄提交打得太密；末章不等待；分段睡，点停止能立刻生效
         }
+        if (stopped) logApp(`[publish] 已停止上传：提交到 ${results.length}/${items.length} 章（客户端断开）`);
         if (streaming) {
-          emit({ type: "done", results });
+          emit({ type: "done", results, stopped });
           res.end();
-        } else json(res, 200, { results });
+        } else if (!res.destroyed) json(res, 200, { results, stopped }); // 客户端已断开就别再写（写已销毁的响应会抛）
         return;
       }
 
