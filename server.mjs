@@ -16,6 +16,26 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
+import { AppError } from "./platforms/shared/errors.mjs";
+import {
+  isAuxDoc,
+  CHAPTER_DIR_RE,
+  FLAT_FILE_RE,
+  NOVEL_FILE_RE,
+  DOC_LEGACY_RE,
+  chapterCore,
+  listBookChapters,
+  readVolumeMd,
+  localVolumesOf,
+  htmlToParas,
+  safeFileName,
+  chapterNumOf,
+  textToDocx,
+  mdToHtml,
+  getWarnings,
+} from "./platforms/shared/book.mjs";
+import { createNdjson } from "./platforms/shared/stream.mjs";
+import { createTomatoPlatform, TomatoApiError } from "./platforms/tomato.mjs";
 
 // 打包成单文件 exe 时（web/build/entry.mjs）__APP_ROOT__ 被设为 exe 所在目录，.env 等数据文件放 exe 旁边；
 // 直接 node 跑源码时保持原行为（.env 在仓库根目录）
@@ -141,11 +161,18 @@ function saveState(patch) {
   fs.writeFileSync(STATE_FILE, JSON.stringify(next, null, 2) + "\n");
   return next;
 }
-const BASE = "https://fanqienovel.com";
-const UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
-const COMMON = { aid: "2503", app_name: "muye_novel" };
 const PORT = Number(process.env.PORT || 8790);
+
+// 番茄平台适配层（接口客户端 / 卷对照 / 章节 / 发布前检都在 platforms/tomato.mjs）。
+// loadEnv / saveEnvKey / logApp 都是函数声明（已提升），这里可以直接拿到引用；LOG_FILE 是
+// 顶层 const，必须等它初始化完再实例化，所以放在文件靠前但 LOG_FILE 之后的位置。
+const tomato = createTomatoPlatform({
+  loadEnv,
+  saveEnvKey,
+  removeEnvKey,
+  log: logApp,
+  logFile: LOG_FILE,
+});
 
 // ---------- .env 读写（值可能含分号，必须按第一个 = 切分） ----------
 
@@ -186,120 +213,10 @@ function saveCsrfToken(token) {
   saveEnvKey("TOMATO_CSRF_TOKEN", token);
 }
 
-// ---------- 番茄接口客户端（与 src/tomato/client.ts 一致） ----------
-
-class TomatoApiError extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-  }
-}
-
-function auth() {
-  const env = loadEnv();
-  if (!env.TOMATO_COOKIE) throw new TomatoApiError(-1, ".env 缺少 TOMATO_COOKIE");
-  if (!env.TOMATO_CSRF_TOKEN) throw new TomatoApiError(-1, ".env 缺少 TOMATO_CSRF_TOKEN");
-  return env;
-}
-
+// 番茄接口客户端 / CSRF 刷新已迁到 platforms/tomato.mjs（createTomatoPlatform），
+// 这里只保留 Electron 注入登录会话要用的 Cookie 读取口。
 // 供 Electron 注入登录会话用（已登录启动时把 .env 的 Cookie 补进内嵌页会话）
 globalThis.__GET_COOKIE__ = () => loadEnv().TOMATO_COOKIE ?? "";
-
-function headers(env, extra = {}) {
-  return {
-    Cookie: env.TOMATO_COOKIE,
-    "User-Agent": UA,
-    Accept: "application/json, text/plain, */*",
-    Origin: BASE,
-    Referer: `${BASE}/main/writer/`,
-    "X-Secsdk-Csrf-Token": env.TOMATO_CSRF_TOKEN,
-    ...extra,
-  };
-}
-
-async function parse(res, pathName) {
-  const text = await res.text();
-  let j;
-  try {
-    j = JSON.parse(text);
-  } catch {
-    throw new TomatoApiError(res.status, `返回非 JSON（HTTP ${res.status}）：${text.slice(0, 120)}`);
-  }
-  if (j.code !== 0) {
-    const msg = j.message || j.msg || "未知错误";
-    const hint = /登录|登陆|csrf|权限|未授权|token/i.test(msg)
-      ? "（鉴权可能失效，请先刷新 Token）"
-      : "";
-    logApp(`[api-err] ${pathName} code=${j.code} msg=${msg} data=${JSON.stringify(j.data ?? null)}`);
-    throw new TomatoApiError(j.code, `${msg}${hint}（番茄 code=${j.code}，详情见 ${LOG_FILE}）`);
-  }
-  return j.data;
-}
-
-async function apiGet(p, params = {}) {
-  const env = auth();
-  const qs = new URLSearchParams({ ...COMMON, ...flat(params) }).toString();
-  const res = await fetch(`${BASE}${p}?${qs}`, { headers: headers(env) });
-  return parse(res, p);
-}
-
-// 参数走 query 的 POST（番茄卷接口只认这种：实测 add_volume / modify/v0 传 JSON body 一律 code=-2 参数有误）
-async function apiPostQuery(p, params = {}) {
-  const env = auth();
-  const qs = new URLSearchParams({ ...COMMON, ...flat(params) }).toString();
-  const res = await fetch(`${BASE}${p}?${qs}`, { method: "POST", headers: headers(env) });
-  return parse(res, p);
-}
-
-async function apiPost(p, params = {}) {
-  const env = auth();
-  const body = new URLSearchParams({ ...COMMON, ...flat(params) }).toString();
-  const res = await fetch(`${BASE}${p}`, {
-    method: "POST",
-    headers: headers(env, { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" }),
-    body,
-  });
-  return parse(res, p);
-}
-
-function flat(p) {
-  const r = {};
-  for (const k of Object.keys(p)) r[k] = String(p[k]);
-  return r;
-}
-
-// ---------- CSRF Token 刷新（与 refresh-token.sh 同原理） ----------
-
-// 用指定 Cookie 向番茄申请 CSRF Token（不写 .env；签发成功即证明 Cookie 有效）
-async function issueCsrf(cookie) {
-  const res = await fetch(
-    `${BASE}/api/author/book/book_list/v0?aid=2503&app_name=muye_novel`,
-    {
-      method: "HEAD",
-      headers: {
-        Cookie: cookie,
-        "User-Agent": UA,
-        Referer: `${BASE}/main/writer/`,
-        "x-secsdk-csrf-request": "1",
-        "x-secsdk-csrf-version": "1.2.22",
-      },
-    },
-  );
-  const line = res.headers.get("x-ware-csrf-token");
-  if (!line) throw new Error("响应里没有 x-ware-csrf-token 头——Cookie 可能已失效，请重新抓取");
-  const [code, token, maxAge, , session] = line.split(",");
-  if (code !== "0" || !token) throw new Error(`服务端拒绝签发 Token（code=${code}）——Cookie 可能已失效`);
-  return { token, hours: Math.round(Number(maxAge) / 3600000), session: `${session ?? ""}`.slice(0, 8) };
-}
-
-async function refreshCsrf() {
-  const env = loadEnv();
-  if (!env.TOMATO_COOKIE) throw new Error(".env 缺少 TOMATO_COOKIE");
-  const r = await issueCsrf(env.TOMATO_COOKIE);
-  saveCsrfToken(r.token);
-  logApp(`[token] CSRF Token 已刷新（有效期约 ${r.hours}h）`); // 只记状态，不记 Token 内容
-  return { ok: true, hours: r.hours }; // 不把 Token 片段返回给界面/日志
-}
 
 // ---------- 番茄登录（弹系统 Chrome 窗口扫码，自动收 Cookie + 签发 Token） ----------
 // iframe 嵌不了番茄登录页（跨域读不到 Cookie），所以本地起一个真实浏览器窗口：
@@ -335,7 +252,7 @@ function findBrowser() {
   return browserCandidates().find((p) => p && fs.existsSync(p)) ?? null;
 }
 
-const LOGIN_URL = `${BASE}/main/writer/`;
+const LOGIN_URL = `${tomato.BASE}/main/writer/`;
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
 let login = { phase: "idle", message: "", result: null, error: null, diag: null }; // idle | waiting | saving | done | error
@@ -412,7 +329,7 @@ function createPuppeteerDriver() {
     },
     async cookies() {
       if (!browser) return null;
-      const cs = await browser.cookies(BASE);
+      const cs = await browser.cookies(tomato.BASE);
       return cs.length ? cs.map((c) => `${c.name}=${c.value}`).join("; ") : null;
     },
     close() {
@@ -449,7 +366,7 @@ async function startLogin() {
       }
       const url = await driver.currentUrl();
       // SSO 跳转期间 URL 不在主域，不探测；回到 writer 主域后才开始验证
-      if (!url || !url.startsWith(BASE)) {
+      if (!url || !url.startsWith(tomato.BASE)) {
         login.diag = `当前登录页地址：${url || "未知"}（尚未回到番茄主域）`;
         return;
       }
@@ -465,7 +382,7 @@ async function startLogin() {
       loginChecking = true;
       try {
         // 试签发 CSRF Token：成功即证明 Cookie 是有效登录态（先验证、后写盘）
-        const r = await issueCsrf(cookieStr);
+        const r = await tomato.issueCsrf(cookieStr);
         try {
           saveEnvKey("TOMATO_COOKIE", cookieStr);
           saveCsrfToken(r.token);
@@ -507,949 +424,10 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
   });
 }
 
-// ---------- 按 articlewriter 约定扫描书籍目录 ----------
-// 结构：<书名>/第NN章-<标题>/NN-<标题>.(md|txt|docx)（正文）＋ NN-<标题>-大纲/场景/人物/人物关系/信息/摘要.(md|txt|docx)（辅助）
-// 有卷模式时章节目录位于 <书名>/<卷名>/ 下；「引言」为保留目录，跳过。
-// 正文文件回退顺序：NN-<标题>.* → 第NN章-<标题>.* → 章节.* → 非辅助后缀的任意 md/txt/docx（同名多种扩展时 md 优先）
-// 平铺结构（无章节目录时自动启用）：<书名>/01.md、02-标题.txt、第3章 标题.md……一文件一章，
-// 序号与标题优先取文件名，取不到再看正文首行（第X章 标题，支持中文数字），再不行按排序续号。
+// 本地书稿解析（目录/卷/章节扫描、md/txt/docx 读取、md→HTML、docx 生成）统一在
+// platforms/shared/book.mjs —— 番茄 / 起点 / 七猫三个平台共用，这里不再重复实现。
 
-const AUX_SUFFIXES = ["-大纲", "-场景", "-人物", "-人物关系", "-信息", "-摘要"];
-// 不是正文的文档：卷.md 这类配置文件 + 带辅助后缀的笔记（大纲/场景/人物…），平铺与浏览都要排除
-const AUX_DOC_NAMES = /^(卷|目录|简介|封面|书名)$/i;
-const isAuxDoc = (name) => {
-  const base = name.replace(/\.(md|txt|docx|doc)$/i, "");
-  return AUX_DOC_NAMES.test(base) || AUX_SUFFIXES.some((s) => base.endsWith(s));
-};
-const CHAPTER_DIR_RE = /^第(\d+)章-(.+)$/;
-// 正文文件：md/txt 直读；.docx 自己解 zip 读（见 readNovelText）；旧版 .doc 只报错不静默跳过
-const FLAT_FILE_RE = /\.(md|txt|docx)$/i;
-const NOVEL_FILE_RE = /\.(md|txt|docx)$/i;
-const DOC_LEGACY_RE = /\.doc$/i;
-const CN_DIGITS = { 零: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 两: 2 };
-const CN_NUM_RE = /^([0-9]+|[零一二三四五六七八九十百两]+)$/;
-// 「第N章/第N回」前缀 + 剩余标题
-const DI_TITLE_RE = /^第\s*([0-9零一二三四五六七八九十百两]+)\s*[章回]\s*[·:：\-—.、\s　]*(.*)$/;
-// 「N章/N节/N回 标题」不带「第」字的写法（01卷-03章-标题 这种平铺命名很常见）
-const CHAPTER_BARE_RE = /^([0-9]{1,4}|[零一二三四五六七八九十百两]+)\s*[章节回]\s*[·:：\-—.、\s　]*(.*)$/;
-// 「N」或「N-标题 / N.标题 / N 标题」开头带阿拉伯数字
-const NUM_TITLE_RE = /^([0-9]{1,4})\s*[.:：、\-—\s　]*(.*)$/;
-
-function cnToNum(s) {
-  if (/^\d+$/.test(s)) return Number(s);
-  if (!/^[零一二三四五六七八九十百两]+$/.test(s)) return NaN;
-  let total = 0;
-  let num = 0;
-  for (const ch of s) {
-    if (ch === "十") { total += (num || 1) * 10; num = 0; }
-    else if (ch === "百") { total += (num || 1) * 100; num = 0; }
-    else if (CN_DIGITS[ch] !== undefined) num = CN_DIGITS[ch];
-    else return NaN;
-  }
-  return total + (num || 0);
-}
-
-function stripChapterPrefix(title) {
-  return String(title || "")
-    .replace(DI_TITLE_RE, (_, _n, rest) => rest)
-    .replace(CHAPTER_BARE_RE, (_, _n, rest) => rest)
-    .trim();
-}
-
-// 从卷名里提取卷号（排序用）：「第一卷」「第2卷」「2卷」「Vol.2」「卷三」→ 数字；解析不出 → null。
-// 中文卷名按 localeCompare("zh") 是拼音序（二 er < 三 sān < 十 shí < 一 yī），「第一卷」会排到最后，
-// 所以卷排序必须先走这里拿数字，localeCompare 只做最后兜底。
-function volNumOf(name) {
-  const s = String(name ?? "");
-  let m = s.match(/第\s*([0-9]{1,3}|[零一二三四五六七八九十百两]{1,4})\s*卷/)
-    || s.match(/^([0-9]{1,3}|[零一二三四五六七八九十百两]{1,4})\s*卷/)
-    || s.match(/^卷\s*([0-9]{1,3}|[零一二三四五六七八九十百两]{1,4})/)
-    || s.match(/^vol\.?\s*([0-9]{1,3})/i);
-  if (!m) return null;
-  const n = cnToNum(m[1]);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-// 章节标题的「去序号」形态（第N章/N节 前缀都剥掉 + 去空白）：
-// 本地与番茄章节对齐用 —— 卷模式下发布标题会按全书连续编号，去掉序号后仍能对上番茄上已有的旧标题
-const CHAPTER_NUM_PREFIX_RE = /^第?\s*[0-9零一二三四五六七八九十百两]+\s*[章节回]\s*[·:：\-—.、\s　]*/;
-const chapterCore = (t) => String(t ?? "").replace(CHAPTER_NUM_PREFIX_RE, "").replace(/\s+/g, "");
-
-function firstMeaningfulLine(text) {
-  for (const line of text.split(/\r?\n/)) {
-    const t = line.trim().replace(/^#+\s*/, "").replace(/^\*+\s*/, "").trim();
-    if (t) return t;
-  }
-  return "";
-}
-
-// ---------- 正文文件读取：md/txt 直读，.docx 自解（零依赖：手解 zip + zlib） ----------
-function zipEntries(buf) {
-  // 从「中央目录结尾记录」(EOCD) 倒查，再按中央目录项拿到每个文件在 zip 里的位置
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= 0 && i >= buf.length - 65558; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error("不是有效的 zip/docx 文件");
-  const count = buf.readUInt16LE(eocd + 10);
-  let off = buf.readUInt32LE(eocd + 16);
-  const out = [];
-  for (let n = 0; n < count; n++) {
-    if (buf.readUInt32LE(off) !== 0x02014b50) break;
-    const entry = {
-      method: buf.readUInt16LE(off + 10),
-      compSize: buf.readUInt32LE(off + 20),
-      localOff: buf.readUInt32LE(off + 42),
-      name: buf.toString("utf8", off + 46, off + 46 + buf.readUInt16LE(off + 28)),
-    };
-    out.push(entry);
-    off += 46 + buf.readUInt16LE(off + 28) + buf.readUInt16LE(off + 30) + buf.readUInt16LE(off + 32);
-  }
-  return out;
-}
-
-function zipExtract(buf, entry) {
-  const lh = entry.localOff;
-  if (buf.readUInt32LE(lh) !== 0x04034b50) throw new Error(`zip 局部头损坏：${entry.name}`);
-  const start = lh + 30 + buf.readUInt16LE(lh + 26) + buf.readUInt16LE(lh + 28);
-  const data = buf.subarray(start, start + entry.compSize);
-  if (entry.method === 0) return data;
-  if (entry.method === 8) return zlib.inflateRawSync(data);
-  throw new Error(`zip 压缩方式 ${entry.method} 不支持：${entry.name}`);
-}
-
-const XML_ENTS = { "&lt;": "<", "&gt;": ">", "&quot": '"', "&apos": "'", "&nbsp": " ", "&amp;": "&" };
-const decodeXml = (s) =>
-  s
-    .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);?/g, (_, d) => String.fromCodePoint(Number(d)))
-    .replace(/&(lt|gt|quot|apos|amp);?/g, (m) => XML_ENTS[m] ?? m);
-
-// docx 的 document.xml → 纯文本：段落之间空行分隔（番茄按空行分段），段内换行保留
-function docxToText(xml) {
-  const bodyStart = xml.indexOf("<w:body");
-  const bodyEnd = xml.indexOf("</w:body>");
-  let s = bodyStart >= 0 ? xml.slice(xml.indexOf(">", bodyStart) + 1, bodyEnd > 0 ? bodyEnd : xml.length) : xml;
-  s = s
-    .replace(/<w:tab[^>]*\/>/g, " ")
-    .replace(/<w:(br|cr)[^>]*\/>/g, "\n")
-    .replace(/<\/w:p\s*>/g, "\n\n") // 段落边界 → 空行（mdToHtml 按空行分段）
-    .replace(/<[^>]+>/g, ""); // 其余标签一律去掉（正文都在 <w:t> 里，内容里的 < > 是实体不会误伤）
-  return decodeXml(s)
-    .replace(/\r/g, "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-function readDocxText(file) {
-  const buf = fs.readFileSync(file);
-  if (buf.length >= 4 && buf.readUInt32LE(0) === 0xe011cfd0) {
-    throw new TomatoApiError(-1, `${path.basename(file)} 是加密的 .docx，读不了；请在 Word 里取消密码后另存`);
-  }
-  const entries = zipEntries(buf);
-  const main = entries.find((e) => e.name === "word/document.xml");
-  if (!main) throw new TomatoApiError(-1, `${path.basename(file)} 里没有 word/document.xml（不是有效的 .docx）`);
-  return docxToText(zipExtract(buf, main).toString("utf8"));
-}
-
-// 文本编码自动识别：BOM 优先（UTF-8 / UTF-16LE / UTF-16BE）→ 严格 UTF-8 → GB18030（兼容 GBK/GB2312/ANSI）。
-// 中文小说 .txt 很多是 Windows 记事本存的 ANSI（GBK），直接按 UTF-8 读会变成一串「�」。
-function decodeTextBuffer(buf) {
-  if (!buf || !buf.length) return "";
-  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString("utf8"); // UTF-8 BOM
-  if (buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le"); // UTF-16LE BOM
-  if (buf[0] === 0xfe && buf[1] === 0xff) {
-    // UTF-16BE：Node 没有现成编码名，交换字节后按 LE 解
-    const swapped = Buffer.from(buf.subarray(2));
-    swapped.swap16();
-    return swapped.toString("utf16le");
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
-  } catch { /* 不是合法 UTF-8 → 继续试 GBK */ }
-  try {
-    const text = new TextDecoder("gb18030", { fatal: true }).decode(buf);
-    warnLoad("检测到非 UTF-8 文本（GBK/ANSI 编码），已自动转换读取");
-    return text;
-  } catch { /* 环境不支持 gb18030 或字节不是合法 GBK → 兜底按 UTF-8（可能带替换符） */ }
-  return buf.toString("utf8");
-}
-
-// 读正文（md/txt/docx）；旧版 .doc 明确报错（OLE 二进制解析成本高，让用户另存为 .docx）
-function readNovelText(file) {
-  if (DOC_LEGACY_RE.test(file))
-    throw new TomatoApiError(-1, `${path.basename(file)} 是旧版 .doc 格式，读不了：请在 Word 里「另存为 → .docx」`);
-  if (/\.docx$/i.test(file)) {
-    try {
-      return readDocxText(file);
-    } catch (e) {
-      if (e instanceof TomatoApiError) throw e;
-      throw new TomatoApiError(-1, `读取 .docx 失败：${path.basename(file)}（${e.message}）`);
-    }
-  }
-  return decodeTextBuffer(fs.readFileSync(file)).replace(/^﻿/, "");
-}
-
-// 加载过程中的提醒（旧版 .doc、被跳过的内容等），随 /api/book-chapters 一起回给界面
-let loadWarnings = [];
-const warnLoad = (m) => { if (!loadWarnings.includes(m)) loadWarnings.push(m); };
-
-// 平铺文件名里的「卷」前缀（兼容多种命名，全部可选；解析后卷名仍可被 卷.md 的声明覆盖）
-const VOL_NUM = "[0-9]{1,4}|[零一二三四五六七八九十百两]+";
-const VOL_SEPS = "[\\s\\-_—.、，·＋+]*";
-// 「卷」后面不能直接跟汉字数字/常用字，否则「一卷」会吞掉「第二卷…」、
-// 「卷王的诞生」会被当成卷 —— 序号后面必须紧跟分隔符或结束才认
-const NOT_CN = "(?![零一二三四五六七八九十百两])";
-const NOT_HAN = "(?![零一二三四五六七八九十百两王宗哥儿子女风草叶)])";
-const VOL_PATTERNS = [
-  new RegExp(`^第\\s*(${VOL_NUM})\\s*卷${NOT_CN}${VOL_SEPS}([\\s\\S]*)$`), // 第1卷- / 第一卷：
-  new RegExp(`^卷\\s*(${VOL_NUM})${VOL_SEPS}([\\s\\S]*)$`), // 卷1- / 卷一
-  new RegExp(`^([0-9]{1,4})\\s*卷${NOT_HAN}${VOL_SEPS}([\\s\\S]*)$`), // 01卷- / 1卷 第一章（仅阿拉伯数字，避免「一卷」）
-  new RegExp(`^[Vv][Oo][Ll]\\.?\\s*[\\s\\-_—.、，·＋+]*([0-9]{1,4})[\\s\\-_—.、，·＋+]*([\\s\\S]*)$`), // Vol.1- / VOL 1_ / Vol.2第一章
-  new RegExp(`^[Vv]\\.?\\s*([0-9]{1,4})[\\s\\-_—.、，·＋+]+([\\s\\S]*)$`), // V1- / v2_（V 后必须跟序号+分隔符，避免误伤标题）
-];
-// 「卷号-章号」纯数字两段（如 01-03-标题）：两段都算序号，第一段当卷、第二段当章
-// 卷号限 1~2 位，避免把「2020-03」这类日期/编号文件名误判成卷
-const VOL_NUM_PAIR_RE = /^([0-9]{1,2})\s*[\-_—.、，·\s]+([0-9]{1,4})(?=[\s\-_—.、，·]|$)([\s\S]*)$/;
-const VOL_SEPS_RE = /^[\s\-_—.、，·＋+]/; // 卷标记与后面内容之间的分隔符（单个字符判断用）
-const VOL_SEPS_RE_G = /^[\s\-_—.、，·＋+]+/g;
-// 书根/书稿下常见但不是卷的目录（平铺模式找卷子目录时跳过）
-const AUX_DIR_NAMES = ["案头资料", "文档", "笔记", "素材", "设定", "大纲", "归档", "引言", "导出", "备份"];
-
-// 平铺模式：目录下直接放章节文件（md/txt/docx），一文件一章；可带卷前缀（01卷-03章-标题 等）
-// 卷来源（都兼容，优先级从高到低）：① 文件名里的卷标记 ② 卷.md 声明的卷名作前缀 ③ 文件名「卷号-章号」两段数字 ④ 卷子目录
-function listFlatChapters(bookDir) {
-  const entryFiles = (dir) => {
-    try {
-      return fs
-        .readdirSync(dir, { withFileTypes: true })
-        .filter((e) => e.isFile() && FLAT_FILE_RE.test(e.name) && !e.name.startsWith(".") && !isAuxDoc(e.name))
-        .map((e) => e.name);
-    } catch {
-      return [];
-    }
-  };
-  const warnLegacyDocs = (dir) => {
-    try {
-      const legacy = fs
-        .readdirSync(dir, { withFileTypes: true })
-        .filter((e) => e.isFile() && DOC_LEGACY_RE.test(e.name))
-        .map((e) => e.name);
-      if (legacy.length)
-        warnLoad(`${dir} 里有 ${legacy.length} 个旧版 .doc（${legacy.slice(0, 3).join("、")}${legacy.length > 3 ? "…" : ""}），读不了：请在 Word 里另存为 .docx`);
-    } catch { /* ignore */ }
-  };
-  warnLegacyDocs(bookDir);
-  const files = entryFiles(bookDir).map((n) => ({ file: n, dirVol: null }));
-  // 顶层没有章节文件时，把子目录当卷（卷名 = 目录名），目录里放平铺章节
-  if (!files.length) {
-    let dirs = [];
-    try {
-      dirs = fs.readdirSync(bookDir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith("."));
-    } catch { /* ignore */ }
-    for (const d of dirs) {
-      if (AUX_DIR_NAMES.some((x) => d.name === x || d.name.startsWith(x))) continue;
-      const innerDir = path.join(bookDir, d.name);
-      // 里面是「第NN章-*」章节目录 → 属于嵌套结构，交给上面的嵌套扫描，平铺不重复收
-      try {
-        if (fs.readdirSync(innerDir, { withFileTypes: true }).some((e) => e.isDirectory() && CHAPTER_DIR_RE.test(e.name))) continue;
-      } catch { /* ignore */ }
-      const inner = entryFiles(innerDir);
-      warnLegacyDocs(innerDir);
-      if (!inner.length) continue;
-      for (const n of inner) files.push({ file: n, dirVol: d.name });
-    }
-  }
-  if (!files.length) return [];
-  // 卷.md（书根或上一级）声明的卷：名称/顺序用来给「第N卷」取名与排序
-  const mdVolumes = readVolumeMd(bookDir).volumes;
-  const declaredByOrder = new Map(mdVolumes.map((v) => [v.order, v.name]));
-  const declaredByName = new Map(mdVolumes.map((v) => [v.name, v]));
-  const declaredNames = [...declaredByName.keys()].sort((a, b) => b.length - a.length);
-  files.sort((a, b) => (a.dirVol ?? "").localeCompare(b.dirVol ?? "", "zh") || a.file.localeCompare(b.file, "zh", { numeric: true, sensitivity: "base" })); // 自然序：2 < 10
-  const out = [];
-  const lastNumByVol = new Map(); // 各卷独立续号（卷内章号从 1 起算）
-  for (const { file: name, dirVol } of files) {
-    const base0 = name.replace(FLAT_FILE_RE, "");
-    let volNum = null; // 文件名里解析出的卷号
-    let volName = dirVol; // 卷名（卷.md 声明的名字优先）
-    let base = base0;
-    // ① 卷标记
-    for (const re of VOL_PATTERNS) {
-      const m = base.match(re);
-      if (!m) continue;
-      const n = cnToNum(m[1]);
-      if (Number.isNaN(n)) continue;
-      volNum = n;
-      base = m[2].trim();
-      break;
-    }
-    // ② 卷.md 里的卷名直接作前缀（新生-第3章 xxx / 新生/第3章 xxx）
-    if (volNum === null && !volName) {
-      const hit = declaredNames.find((n2) => base === n2 || (base.startsWith(n2) && VOL_SEPS_RE.test(base[n2.length])));
-      if (hit) {
-        volName = hit;
-        volNum = mdVolumes.find((v) => v.name === hit)?.order ?? null;
-        base = base.slice(hit.length).replace(VOL_SEPS_RE_G, "");
-      }
-    }
-    // ③ 「卷号-章号」两段数字（01-03-标题）
-    let num = null;
-    let title = null;
-    if (volNum === null && !volName) {
-      const pair = base.match(VOL_NUM_PAIR_RE);
-      if (pair) {
-        volNum = Number(pair[1]);
-        base = pair[3].replace(VOL_SEPS_RE_G, "").trim(); // 去掉卷号-章号后面的分隔符
-        title = null;
-        num = Number(pair[2]); // 先把第二段当章号（卷-章 已定），后面文件名解析若能给出标题就用它
-      }
-    }
-    let m = base.match(DI_TITLE_RE) || base.match(CHAPTER_BARE_RE) || base.match(NUM_TITLE_RE);
-    if (m) {
-      const n = cnToNum(m[1]);
-      if (!Number.isNaN(n)) { num = n; title = m[2].trim(); }
-    }
-    let content = readNovelText(path.join(bookDir, name));
-    content = content.replace(/^#\s.*\n/, "").replace(/^\n+|\n+$/g, ""); // 去首部 H1
-    // 文件名给不全序号/标题 → 看正文首行（如「第一章 初入江湖」）
-    if (num === null || !title) {
-      const cm = firstMeaningfulLine(content).match(DI_TITLE_RE);
-      if (cm) {
-        const n = cnToNum(cm[1]);
-        if (!Number.isNaN(n)) {
-          if (num === null) num = n;
-          if (!title) title = cm[2].trim();
-        }
-      }
-    }
-    const key = volName ?? (volNum !== null ? `#${volNum}` : "");
-    const numFromName = num !== null;
-    if (num === null) num = (lastNumByVol.get(key) ?? 0) + 1; // 纯标题文件名：按排序位置在该卷内续号
-    // 剥掉标题自带的「第N章」前缀，避免发布标题重复章节号
-    title = stripChapterPrefix(title);
-    // 文件名没给出标题 → 去掉序号/章节号后剩下的那段就是章节名（两段数字命名常见）
-    if (!title) {
-      const rest = stripChapterPrefix(base);
-      if (rest && rest !== String(num)) title = rest;
-    }
-    // 完全没有序号（纯标题文件名）时，文件名本身就是章节名
-    if (!title && !numFromName) title = base.trim();
-    lastNumByVol.set(key, num);
-    // 卷名：卷.md 声明的名字 > 目录名/文件名里的卷名 > 「第N卷」
-    const finalVol = volName ?? (volNum !== null ? (declaredByOrder.get(volNum) ?? `第${volNum}卷`) : null);
-    out.push({
-      num,
-      title,
-      vol: finalVol,
-      volNum,
-      file: dirVol ? `${dirVol}/${name}` : name,
-      wordCount: content.replace(/\s/g, "").length,
-      content,
-    });
-  }
-  // 有卷：按「卷的顺序（卷.md 顺序 → 卷号数字 → 拼音兜底）→ 卷内章号」排；无卷：仍按章节序号排（原行为）
-  // 注意：未声明的卷不能按「出现顺序」认领 rank——files 初始排序是 localeCompare("zh") 拼音序，
-  // 「第一卷/第二卷/第十卷」会排成 二<三<十<一，导致卷顺序错乱（上传顺序=阅读顺序，错了就全乱）。
-  const volOrder = new Map();
-  if (out.some((c) => c.vol)) {
-    mdVolumes.forEach((v, i) => volOrder.set(v.name, i + 1));
-    let extra = mdVolumes.length;
-    const undeclared = [...new Set(out.map((c) => c.vol).filter((v) => v && !volOrder.has(v)))];
-    undeclared.sort(
-      (a, b) =>
-        (volNumOf(a) ?? Infinity) - (volNumOf(b) ?? Infinity) ||
-        a.localeCompare(b, "zh", { numeric: true, sensitivity: "base" })
-    );
-    for (const v of undeclared) volOrder.set(v, ++extra);
-    out.sort(
-      (a, b) =>
-        (a.vol ? 1 : 0) - (b.vol ? 1 : 0) ||
-        (volOrder.get(a.vol) ?? 0) - (volOrder.get(b.vol) ?? 0) ||
-        a.num - b.num
-    );
-  } else {
-    // 按解析出的章节序号排序（稳定：同号文件保持文件名自然序）。
-    // 否则「第N章/第N回」命名或序号在正文里的文件会按文件名落在中文区，顺序错乱
-    out.sort((a, b) => a.num - b.num);
-  }
-  // 番茄的 chapter_index 是全书连续的（卷只是分组），所以有卷时发布标题按全书顺序连续编号，
-  // 否则两个卷都有「第1章」会在番茄端看起来乱序；无卷时保持文件里的序号不变
-  const renumber = volOrder.size > 0;
-  return out.map((c, i) => ({
-    index: i + 1,
-    ...c,
-    publishNum: renumber ? i + 1 : c.num,
-    publishTitle: c.title
-      ? `第${renumber ? i + 1 : c.num}章 ${c.title}`
-      : `第${renumber ? i + 1 : c.num}章`,
-  }));
-}
-
-// ---------- 本地卷（卷.md）规则：与写书计划里「小说 → 卷 → 章节」的约定对齐 ----------
-// 真实书里 卷.md 有两种写法，都要认：
-//   ## vol_1 / - 名称：新生 / - 顺序：1 / - 描述：…      （神念换天、听潮人）
-//   ## 旱魃除灾 / - 名称：旱魃除灾 / - 顺序：1            （八仙剧本：标题即卷名）
-// 模板自带的 <!-- … --> 说明里有「## 卷ID | 名称 | 描述」示例行，先剥注释再解析，示例也不算卷。
-function readVolumeMd(bookDir) {
-  // 传进来的可能是单个文档（整本一个文件）→ 卷.md 在它所在目录/上一级
-  let dir = bookDir;
-  try {
-    if (fs.statSync(bookDir).isFile()) dir = path.dirname(bookDir);
-  } catch { /* 路径不存在时按原样拼路径 */ }
-  // 卷.md 在书根，而章节常在 书根/书稿/ 下：两个位置都找
-  for (const p of [path.join(dir, "卷.md"), path.join(path.dirname(dir), "卷.md")]) {
-    if (!fs.existsSync(p)) continue;
-    let txt;
-    try {
-      txt = decodeTextBuffer(fs.readFileSync(p)).replace(/^\uFEFF/, "").replace(/<!--[\s\S]*?-->/g, "");
-    } catch {
-      continue;
-    }
-    const volumes = [];
-    for (const block of txt.split(/\r?\n(?=##\s)/)) {
-      const hm = block.match(/^##\s+(.+?)\s*$/m);
-      if (!hm) continue;
-      const f = {};
-      for (const fm of block.matchAll(/^\s*[-*]\s*(名称|顺序|描述)\s*[:：]\s*(.*)$/gm)) f[fm[1]] = fm[2].trim();
-      const name = f["名称"] || hm[1].trim();
-      if (!name || name.includes("|")) continue;
-      const order = Number(f["顺序"]);
-      volumes.push({ id: hm[1].trim(), name, order: Number.isFinite(order) ? order : volumes.length + 1, desc: f["描述"] ?? "" });
-    }
-    volumes.sort((a, b) => a.order - b.order);
-    return { file: p, volumes };
-  }
-  return { file: null, volumes: [] };
-}
-
-// 本地卷清单 = 卷.md 声明的卷 ∪ 实际扫到的卷目录（卷.md 顺序优先，未声明的排在后面）
-function localVolumesOf(bookDir, chapters) {
-  const md = readVolumeMd(bookDir);
-  const byName = new Map();
-  md.volumes.forEach((v) => byName.set(v.name, { name: v.name, order: v.order, declared: true, count: 0 }));
-  for (const c of chapters) {
-    if (!c.vol) continue;
-    if (!byName.has(c.vol)) byName.set(c.vol, { name: c.vol, order: md.volumes.length + byName.size + 1, declared: false, count: 0 });
-    byName.get(c.vol).count++;
-  }
-  return [...byName.values()].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, "zh"));
-}
-
-// ---------- 番茄端的卷：读取 / 与本地卷对照 / 建卷 ----------
-// 实测规则（chunk 逆向 + 真实账号只读探测，另见 AGENTS.md）：
-// - 章节挂在书上（平铺表），每章带 volume_id / volume_name，卷只是分组容器
-// - volume_list/v1 返回**倒序**（新卷在前），官方 UI 拿到后 .reverse() → 这里统一按显示顺序（第 1 卷在前）返回
-// - 没有「移动章节 / 改章节顺序」的接口 → 章节只能追加，chapter_index 由番茄按发布顺序跨卷连续分配
-// - add_volume / modify/v0 的参数只能走 query（实测传 JSON body 一律 code=-2 参数有误）
-// - 建卷限制：code=-4054「暂不支持创建多个无章节的分卷」→ 新卷只能紧邻它的第一章发布前创建
-async function fetchRemoteVolumeRaw(bookId) {
-  const data = await apiGet("/api/author/volume/volume_list/v1", { book_id: bookId });
-  return Array.isArray(data) ? data : (data?.volume_list ?? []);
-}
-
-async function fetchRemoteVolumes(bookId) {
-  return (await fetchRemoteVolumeRaw(bookId)).slice().reverse(); // 显示顺序
-}
-
-const volNameOf = (v) => String(v?.volume_name ?? "").trim();
-
-// 章节列表：接口单页上限 100，自动翻页拉全量（满页才继续，最多 50 页兜底）
-async function fetchChapters(bookId, volumeId = "") {
-  const items = [];
-  for (let pageIndex = 0; pageIndex < 50; pageIndex++) {
-    const data = await apiGet("/api/author/chapter/chapter_list/v1", {
-      book_id: bookId,
-      volume_id: volumeId,
-      page_index: pageIndex,
-      page_count: 100,
-      status: 0,
-      must_have_correction_feedback: 0,
-      need_correction_feedback_num: 1,
-      sort: "",
-    });
-    const list = Array.isArray(data) ? data : (data?.item_list ?? []);
-    items.push(...list);
-    if (list.length < 100) break; // 不满一页 = 已取完
-  }
-  return items;
-}
-
-// 全书章节：逐卷取（实测 volume_id 传空不等于「全部卷」，逐卷取最稳），并补上 volume_id / volume_name
-async function fetchAllChapters(bookId) {
-  const vols = await fetchRemoteVolumes(bookId);
-  if (!vols.length) return fetchChapters(bookId, "");
-  const out = [];
-  for (const v of vols) {
-    const id = String(v.volume_id);
-    for (const it of await fetchChapters(bookId, id)) {
-      if (!it.volume_id) it.volume_id = id;
-      if (!it.volume_name) it.volume_name = volNameOf(v);
-      out.push(it);
-    }
-  }
-  return out;
-}
-
-// 章节正文：GET /api/author/edit_article/v0/（番茄前端 Publish chunk 的 GET_EDIT_ARTICLE，实测 code=0）。
-// data.content 是 HTML（每段一个 <p>，首段通常就是「第N章 标题」行），存盘前转纯文本段落。
-async function fetchChapterContent(bookId, itemId) {
-  const data = await apiGet("/api/author/edit_article/v0/", { book_id: bookId, item_id: itemId, from_source: 1 });
-  return {
-    title: String(data?.title ?? "").trim(),
-    content: String(data?.content ?? ""),
-  };
-}
-
-// 正文 HTML → 段落数组：换行标签转 \n，块元素收尾记段落边界，其余标签剥掉，最后还原 HTML 实体
-function htmlToParas(html) {
-  let s = String(html ?? "");
-  s = s.replace(/<\s*br\s*\/?\s*>/gi, "\n");
-  s = s.replace(/<\/\s*(?:p|div|h[1-6]|li|ul|ol|blockquote)\s*>/gi, "\u0000");
-  s = s.replace(/<[^>]*>/g, "");
-  const decode = (x) =>
-    x
-      .replace(/&nbsp;/g, " ")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-      .replace(/&amp;/g, "&"); // &amp; 最后处理，避免把已还原的真 <>& 再解一遍
-  return s
-    .split("\u0000")
-    .map((p) => decode(p).trim())
-    .filter((p) => p);
-}
-
-// 文件名安全化（Windows/类 Unix 通用）：去掉非法字符与控制符，限长
-function safeFileName(name, fallback = "章节") {
-  const s = String(name ?? "")
-    .replace(/[<>:"/\\|?*[\u0000-\u001f]]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/[. ]+$/, "");
-  return (s || fallback).slice(0, 120);
-}
-
-// 从章节标题解析「第N章/回」编号（下载排序用；解析不到回 NaN）。阿拉伯与中文数字都认（第一章 = 1）
-const chapterNumOf = (title) => {
-  const m = String(title ?? "").match(/第\s*([0-9]{1,4}|[零一二三四五六七八九十百两]{1,4})\s*[章回]/);
-  if (!m) return NaN;
-  const n = cnToNum(m[1]);
-  return Number.isFinite(n) ? n : NaN;
-};
-
-// ---------- .docx 生成（零依赖）：手写 store 法 zip（不压缩，文本量小无所谓）+ 最小 OOXML 三件套 ----------
-// Word/WPS 只要求 [Content_Types].xml、_rels/.rels、word/document.xml 就能打开；标题不靠 styles.xml，
-// 直接加粗+字号（w:sz 单位是半点），兼容性最好。
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-// zipStore：只支持“不压缩”条目（method 0），够用且免 zlib 打包逻辑
-function zipStore(entries) {
-  const dosTime = 0;
-  const dosDate = ((2020 - 1980) << 9) | (1 << 5) | 1; // 固定 2020-01-01，避免 0 日期被挑刺
-  const locals = [];
-  const centrals = [];
-  let offset = 0;
-  for (const e of entries) {
-    const name = Buffer.from(e.name, "utf8");
-    const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data), "utf8");
-    const crc = crc32(data);
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0);
-    lh.writeUInt16LE(20, 4);
-    lh.writeUInt16LE(0x0800, 6); // UTF-8 名字标志
-    lh.writeUInt16LE(0, 8); // method = store
-    lh.writeUInt16LE(dosTime, 10);
-    lh.writeUInt16LE(dosDate, 12);
-    lh.writeUInt32LE(crc, 14);
-    lh.writeUInt32LE(data.length, 18);
-    lh.writeUInt32LE(data.length, 22);
-    lh.writeUInt16LE(name.length, 26);
-    locals.push(lh, name, data);
-    const ch = Buffer.alloc(46);
-    ch.writeUInt32LE(0x02014b50, 0);
-    ch.writeUInt16LE(20, 4);
-    ch.writeUInt16LE(20, 6);
-    ch.writeUInt16LE(0x0800, 8);
-    ch.writeUInt16LE(0, 10);
-    ch.writeUInt16LE(dosTime, 12);
-    ch.writeUInt16LE(dosDate, 14);
-    ch.writeUInt32LE(crc, 16);
-    ch.writeUInt32LE(data.length, 20);
-    ch.writeUInt32LE(data.length, 24);
-    ch.writeUInt16LE(name.length, 28);
-    ch.writeUInt32LE(offset, 42); // 本地头偏移
-    centrals.push(ch, name);
-    offset += 30 + name.length + data.length;
-  }
-  const cd = Buffer.concat(centrals);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(entries.length, 8);
-  end.writeUInt16LE(entries.length, 10);
-  end.writeUInt32LE(cd.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, cd, end]);
-}
-// OOXML 文本转义：XML 1.0 连控制字符都不允许，必须剥掉（番茄正文偶发脏字符会直接让 Word 报“文件损坏”）
-function xmlEscape(s) {
-  return String(s)
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-// blocks: [{ text, heading? }] → .docx Buffer（标题段 = 加粗 16pt）
-function textToDocx(blocks) {
-  const body = blocks
-    .map((b) => {
-      const rpr = b.heading ? '<w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>' : "";
-      return `<w:p><w:r>${rpr}<w:t xml:space="preserve">${xmlEscape(b.text)}</w:t></w:r></w:p>`;
-    })
-    .join("");
-  const doc =
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
-    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
-    body +
-    "</w:body></w:document>";
-  return zipStore([
-    {
-      name: "[Content_Types].xml",
-      data:
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
-        '<Types xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
-        "</Types>",
-    },
-    {
-      name: "_rels/.rels",
-      data:
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
-        "</Relationships>",
-    },
-    { name: "word/document.xml", data: doc },
-  ]);
-}
-
-// 本地卷名 → 番茄卷的对照（规则）：
-// 1) 同名直接复用；2) 没同名的本地卷按位置认领番茄里未被认领的卷，并把番茄卷**改名成本地卷名**；
-// 3) 还多出来的本地卷 → add_volume 新建（dryRun 只报告不建：番茄不允许同时存在多个无章节的空卷）
-async function syncVolumes(bookId, names, { dryRun = false } = {}) {
-  const raw = await fetchRemoteVolumeRaw(bookId); // 番茄原序（新卷在前）
-  const display = raw.slice().reverse(); // 显示顺序（第 1 卷在前）
-  const wanted = [...new Set(names.map((n) => String(n ?? "").trim()).filter(Boolean))];
-  const taken = new Set();
-  const matched = new Map(); // 本地卷名 → { volume_id, volume_name, action }
-  for (const n of wanted) {
-    const hit = display.find((v) => !taken.has(String(v.volume_id)) && volNameOf(v) === n);
-    if (hit) {
-      taken.add(String(hit.volume_id));
-      matched.set(n, { volume_id: String(hit.volume_id), volume_name: volNameOf(hit), action: "复用同名卷" });
-    }
-  }
-  const free = display.filter((v) => !taken.has(String(v.volume_id)));
-  const toCreate = [];
-  for (const n of wanted) {
-    if (matched.has(n)) continue;
-    const v = free.shift(); // 按位置认领：本地第 i 卷 ↔ 番茄第 i 卷
-    if (v) {
-      taken.add(String(v.volume_id));
-      matched.set(n, { volume_id: String(v.volume_id), volume_name: volNameOf(v), action: `改名 → ${n}` });
-    } else toCreate.push(n);
-  }
-
-  const actions = [];
-  const renames = [...matched].filter(([, v]) => v.action !== "复用同名卷");
-  if (renames.length) {
-    if (dryRun) {
-      for (const [n, v] of renames) actions.push(`将把番茄卷「${v.volume_name}」(${v.volume_id}) 改名为「${n}」`);
-    } else {
-      // modify/v0 要整卷列表（volume_data = 番茄**原序**，与官方 UI reverse 后一致），只改名字、不动 volume_id
-      const nameById = new Map(renames.map(([n, v]) => [String(v.volume_id), n]));
-      const vd = raw.map((v) => ({
-        volume_id: String(v.volume_id),
-        volume_name: nameById.get(String(v.volume_id)) ?? volNameOf(v),
-      }));
-      await apiPostQuery("/api/author/volume/modify/v0", { book_id: bookId, volume_data: JSON.stringify(vd) });
-      for (const [n, v] of renames) {
-        matched.set(n, { volume_id: v.volume_id, volume_name: n, action: `已改名「${v.volume_name}」→「${n}」` });
-        actions.push(`已把番茄卷「${v.volume_name}」改名为「${n}」`);
-      }
-    }
-  }
-
-  for (const n of toCreate) {
-    if (dryRun) actions.push(`番茄上没有可认领的卷：「${n}」将在发布该卷第一章前新建`);
-    else actions.push(`番茄上没有可认领的卷：「${n}」将在发布该卷第一章前新建（番茄不许同时存在多个空卷）`);
-    // 不在这里建：番茄 code=-4054 不让同时存在多个无章节的分卷，必须等该卷要发第一章时再建
-    matched.set(n, { volume_id: "", volume_name: n, action: "待新建", pending: true });
-  }
-
-  const map = new Map();
-  for (const n of wanted) map.set(n, matched.get(n));
-  return { map, actions, volumes: wanted.map((n) => ({ local: n, ...matched.get(n) })) };
-}
-
-// 懒建卷：发布某卷的第一章前调用（add_volume 只认 query 参数）
-async function ensureRemoteVolume(bookId, name) {
-  let createdId = "";
-  try {
-    const data = await apiPostQuery("/api/author/volume/add_volume/v0", { book_id: bookId, volume_name: name });
-    createdId = String(data?.volume_id ?? "");
-  } catch (e) {
-    if (e.code === -4054)
-      throw new TomatoApiError(-4054, `番茄不允许同时存在多个无章节的分卷，建卷「${name}」失败：先把前一卷的章节发出去（或删除空卷）`);
-    throw e;
-  }
-  if (!createdId) {
-    const again = await fetchRemoteVolumes(bookId); // 接口没回 volume_id → 回查列表按名字找
-    createdId = String(again.find((v) => volNameOf(v) === name)?.volume_id ?? "");
-  }
-  if (!createdId) throw new TomatoApiError(-1, `新建卷「${name}」失败：番茄没返回 volume_id`);
-  logApp(`[volumes] 已新建卷「${name}」(volume_id=${createdId})`);
-  return createdId;
-}
-
-// ---------- 单文档模式：所有章节都在一个文件里（txt / md / docx），从文档里拆出章节 ----------
-// 章节标题行（只有「整行就是标题」的短行才算，正文里出现的「第3章」字样不会误判）
-const DOC_HEAD_WORD_RE = /^(楔子|序章|序言|引子|前言|后记|尾声|终章|番外篇|番外)(?:[ 　.．、:：·\-—–]+[^。．,，;；!！?？\s]{0,20})?$/;
-const DOC_HEAD_MAX = 40;
-
-function docHeading(line) {
-  // md 写法（## 第1章 标题）先剥掉标记，纯文本行原样
-  const t = String(line).trim().replace(/^#+\s*/, "").replace(/^[*\-–—]{1,3}\s+(?=\S)/, "").trim();
-  if (!t || t.length > DOC_HEAD_MAX) return null;
-  let m = t.match(/^第\s*([0-9零一二三四五六七八九十百两]+)\s*([章回节卷])([\s\S]*)$/);
-  if (m) {
-    // 序号+章/卷后面必须是行尾或分隔符，否则是正文句子（「第一章正文第一段。」不算标题）
-    if (m[3] && !/^[ 　.．、:：·\-—–]/.test(m[3])) return null;
-    const n = cnToNum(m[1]);
-    if (Number.isNaN(n)) return null;
-    return { kind: m[2] === "卷" ? "vol" : "chap", num: n, title: m[3].trim() };
-  }
-  m = t.match(/^([0-9]{1,4}|[零一二三四五六七八九十百两]+)\s*[章回节]([ \t.．、:：·\-—–]+[\s\S]*|)$/);
-  if (m) {
-    const n = cnToNum(m[1]);
-    if (Number.isNaN(n)) return null;
-    return { kind: "chap", num: n, title: m[2].trim() };
-  }
-  m = t.match(DOC_HEAD_WORD_RE);
-  // 「楔子」这种独占一行（或后面只跟个短名）才算章；「楔子正文，足够长的一段…」是正文，不能当标题
-  if (m) return { kind: "chap", num: null, title: [m[1], (m[2] ?? "").trim()].filter(Boolean).join(" ") };
-  return null;
-}
-
-// 整本一个文件 → 章节列表。文档里的「第N卷」标记决定其后章节属于哪一卷，
-// 卷名优先用同目录 卷.md 声明的名字；章号缺失时按出现顺序在该卷内续号
-function listSingleDocChapters(file) {
-  const label = path.basename(file).replace(/\.(docx|txt|md)$/i, "");
-  let text;
-  try {
-    text = readNovelText(file).replace(/\r/g, "");
-  } catch (e) {
-    if (e instanceof TomatoApiError) throw e;
-    throw new TomatoApiError(-1, `读取文档失败：${file}（${e.message}）`);
-  }
-  const declaredByOrder = new Map(readVolumeMd(file).volumes.map((v) => [v.order, v.name]));
-  const lines = text.split("\n");
-  // 去首尾空白、行尾空格、孤立页码行（txt/docx 粘贴常见），并压掉多余空行
-  const clean = (s) => s.replace(/[ \t]+\n/g, "\n").replace(/^\d{1,4}[ 　]*$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
-  const out = [];
-  const pre = [];
-  let cur = null;
-  let vol = null;
-  const flush = () => {
-    if (!cur) return;
-    let body = clean(cur.lines.join("\n"));
-    let title = cur.title;
-    if (!title) {
-      const head = body.split("\n")[0].trim(); // 「第1章」单独一行、标题在下一行的写法
-      if (head && head.length <= 24 && body.includes("\n")) {
-        title = head;
-        body = body.split("\n").slice(1).join("\n").trim();
-      }
-    }
-    if (body) out.push({ num: cur.num, title: stripChapterPrefix(title), vol: cur.vol, file: `${label}#${out.length + 1}`, content: body });
-    cur = null;
-  };
-  for (const raw of lines) {
-    const h = docHeading(raw);
-    if (h && h.kind === "vol") {
-      flush();
-      vol = declaredByOrder.get(h.num) ?? (h.title || `第${h.num}卷`);
-      continue;
-    }
-    if (h && h.kind === "chap") {
-      flush();
-      cur = { num: h.num, title: h.title, vol, lines: [] };
-      continue;
-    }
-    (cur ? cur.lines : pre).push(raw);
-  }
-  flush();
-  if (!out.length) {
-    const body = clean(lines.join("\n"));
-    if (!body) throw new TomatoApiError(-1, `文档里没有正文：${file}`);
-    warnLoad("文档里没找到「第N章 标题」这样的章节行，整篇作为一个章节");
-    out.push({ num: 1, title: label, vol, file: `${label}#1`, content: body });
-  }
-  const preBody = clean(pre.join("\n"));
-  if (preBody && out.length > 1) {
-    if (preBody.length >= 200) {
-      out.unshift({ num: null, title: "前言", vol: out[0].vol, file: `${label}#前言`, content: preBody });
-      warnLoad(`文档开头有 ${preBody.length} 字不属于任何章节，已作为「前言」章节`);
-    } else {
-      warnLoad(`文档开头 ${preBody.length} 字（书名/简介之类）没有章节标题，已忽略`);
-    }
-  }
-  const lastNum = new Map(); // 卷内章号续号（各卷独立）
-  for (const c of out) {
-    const key = c.vol ?? "";
-    if (c.num === null) c.num = (lastNum.get(key) ?? 0) + 1;
-    lastNum.set(key, Math.max(lastNum.get(key) ?? 0, c.num));
-  }
-  // 有卷 → 发布标题按全书顺序连续编号（番茄 chapter_index 跨卷连续）；无卷 → 用文档里的章号
-  const renumber = out.some((c) => c.vol);
-  return out.map((c, i) => ({
-    index: i + 1,
-    ...c,
-    volNum: null,
-    wordCount: c.content.replace(/\s/g, "").length,
-    publishNum: renumber ? i + 1 : c.num,
-    publishTitle: c.title ? `第${renumber ? i + 1 : c.num}章 ${c.title}` : `第${renumber ? i + 1 : c.num}章`,
-  }));
-}
-
-function listBookChapters(bookDir) {
-  loadWarnings = [];
-  let st = null;
-  try {
-    st = fs.statSync(bookDir);
-  } catch { /* 不存在 */ }
-  if (st?.isFile()) return listSingleDocChapters(bookDir); // 直接给了一个文档 → 单文档模式
-  if (!st?.isDirectory()) throw new TomatoApiError(-1, `书目录不存在：${bookDir}`);
-  // 无「第NN章-*」章节目录时自动尝试平铺结构
-  let topEntries = [];
-  try {
-    topEntries = fs.readdirSync(bookDir, { withFileTypes: true });
-  } catch { /* ignore */ }
-  if (!topEntries.some((e) => e.isDirectory() && CHAPTER_DIR_RE.test(e.name))) {
-    const flat = listFlatChapters(bookDir);
-    if (flat.length) return flat;
-  }
-  const pad = (n) => String(n).padStart(2, "0");
-  const found = [];
-  const scan = (dir, vol) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const m = ent.name.match(CHAPTER_DIR_RE);
-      if (m) {
-        const num = Number(m[1]);
-        const title = m[2];
-        const folder = path.join(dir, ent.name);
-        const files = fs.readdirSync(folder).filter((f) => NOVEL_FILE_RE.test(f));
-        // 正文文件名候选：md/txt/docx 都认（同名多种扩展并存时 md 优先，沿用历史约定）
-        const pickNamed = (base) => {
-          const lc = base.toLowerCase();
-          for (const ext of ["md", "txt", "docx"]) {
-            const hit = files.find((f) => f.toLowerCase() === `${lc}.${ext}`);
-            if (hit) return hit;
-          }
-        };
-        const file =
-          pickNamed(`${pad(num)}-${title}`) ??
-          pickNamed(`第${pad(num)}章-${title}`) ??
-          pickNamed("章节") ??
-          files.find((f) => !isAuxDoc(f));
-        if (!file) {
-          if (fs.readdirSync(folder).some((f) => DOC_LEGACY_RE.test(f)))
-            warnLoad(`${ent.name}/ 里只有旧版 .doc，读不了（请在 Word 里另存为 .docx）`);
-          continue; // 没有正文文件的章节目录，跳过
-        }
-        let content = readNovelText(path.join(folder, file));
-        content = content.replace(/^#\s.*\n/, "").replace(/^\n+|\n+$/g, ""); // 去首部 H1
-        found.push({
-          num,
-          title,
-          vol: vol || null,
-          file: path.relative(bookDir, path.join(folder, file)),
-          wordCount: content.replace(/\s/g, "").length,
-          content,
-        });
-      } else if (!vol && ent.name !== "引言") {
-        scan(path.join(dir, ent.name), ent.name); // 卷实体目录（只下钻一层）
-      }
-    }
-  };
-  scan(bookDir, null);
-  // 顺序规则（用户定的）：书根章节 → 各卷按 卷.md 的「顺序」 → 卷内按章号
-  // 无 卷.md 声明时不能直接 localeCompare("zh")——中文卷名是拼音序（二 er < 三 sān < 十 shí < 一 yī），
-  // 「第一卷」会排到最后；先按卷名里解析出的卷号数字排，拼音只做最后兜底
-  const volRank = new Map(readVolumeMd(bookDir).volumes.map((v, i) => [v.name, i + 1]));
-  const rank = (vol) => (vol ? (volRank.get(vol) ?? volRank.size + 1) : 0);
-  found.sort(
-    (a, b) =>
-      (a.vol ? 1 : 0) - (b.vol ? 1 : 0) ||
-      rank(a.vol) - rank(b.vol) ||
-      (volNumOf(a.vol) ?? Infinity) - (volNumOf(b.vol) ?? Infinity) ||
-      (a.vol ?? "").localeCompare(b.vol ?? "", "zh", { numeric: true, sensitivity: "base" }) ||
-      a.num - b.num
-  );
-  // 有卷时发布标题按全书顺序连续编号（番茄的 chapter_index 就是跨卷连续的，
-  // 两卷都有「第1章」在番茄端会看起来乱序）；无卷时保持目录里的序号（原行为）
-  const renumber = found.some((c) => c.vol);
-  return found.map((c, i) => ({
-    index: i + 1,
-    ...c,
-    publishNum: renumber ? i + 1 : c.num,
-    publishTitle: `第${renumber ? i + 1 : c.num}章 ${c.title}`, // 番茄风格：阿拉伯数字
-  }));
-}
-
-function mdToHtml(md) {
-  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return md
-    .split(/\n\s*\n/)
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .map((p) => `<p>${esc(p).replace(/\n/g, "<br>")}</p>`)
-    .join("\n");
-}
-
-// 发布前风险检查（官网 UI「内容检测方式」同一端点）：POST /app/book/pre_audit_article/v0/
-// pre_audit_type：1=基础检测（不限次数）、0=全面检测（每章节限 2 次）；返回 risk_texts 列表
-async function preAudit(itemId, html, type) {
-  const data = await apiPost("/app/book/pre_audit_article/v0/", {
-    item_id: itemId,
-    content: html,
-    pre_audit_type: type,
-  });
-  const r = data?.pre_audit_result ?? {};
-  const risks = Array.isArray(r.risk_texts) ? r.risk_texts.filter((x) => x && x.text) : [];
-  return { risks };
-}
+// 番茄端的卷 / 章节 / 卷对照 / 发布前检已迁到 platforms/tomato.mjs（createTomatoPlatform）。
 
 // 通用等待：连续请求之间稍作间隔（下载章节 120ms、上传章节按界面配的 gap_sec），两条链共用
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1490,7 +468,7 @@ const server = http.createServer(async (req, res) => {
         const env = loadEnv();
         let check = null;
         try {
-          check = await apiGet("/app/book/check_frequency/v0/");
+          check = await tomato.apiGet("/app/book/check_frequency/v0/");
         } catch (e) {
           check = { error: e.message };
         }
@@ -1505,7 +483,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       case "POST /api/refresh-token": {
-        json(res, 200, await refreshCsrf());
+        json(res, 200, await tomato.refreshCsrf());
         return;
       }
 
@@ -1569,7 +547,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       case "GET /api/novels": {
-        const data = await apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
+        const data = await tomato.apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
         const list = Array.isArray(data) ? data : data?.book_list ?? data?.list ?? [];
         json(res, 200, list);
         return;
@@ -1582,13 +560,13 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         const bookId = String(body.book_id || "");
         if (!bookId) throw new TomatoApiError(-2, "缺少 book_id");
-        const listData = await apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
+        const listData = await tomato.apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
         const list = Array.isArray(listData) ? listData : listData?.book_list ?? listData?.list ?? [];
         const book = list.find((b) => String(b.book_id) === bookId);
         if (!book) throw new TomatoApiError(-1, "账号下未找到该书籍（可能已被删除，请刷新列表）");
         if (book.is_signing) throw new TomatoApiError(-1, "作品签约中暂不支持删除（签约评估通过 21 天后不签约可删除）");
         if (book.can_delete === false) throw new TomatoApiError(-1, "该书籍当前不可删除（已签约或不满足删除条件）");
-        const data = await apiPost("/api/author/book/delete/v0", { book_id: bookId });
+        const data = await tomato.apiPost("/api/author/book/delete/v0", { book_id: bookId });
         json(res, 200, { book_id: bookId, book_name: book.book_name ?? "", data });
         return;
       }
@@ -1597,7 +575,7 @@ const server = http.createServer(async (req, res) => {
       // 返回平铺列表，label 字段即分组：主分类 / 主题 / 角色 / 情节。这里按 label 分组返回，前端渲染下拉框。
       case "GET /api/categories": {
         const gender = url.searchParams.get("gender") || "0";
-        const data = await apiGet("/api/author/book/category_list/v0/", { gender });
+        const data = await tomato.apiGet("/api/author/book/category_list/v0/", { gender });
         const list = Array.isArray(data) ? data : data?.list ?? data?.category_list ?? [];
         const order = [];
         const byLabel = new Map();
@@ -1682,7 +660,7 @@ const server = http.createServer(async (req, res) => {
         logApp(`[create] 提交番茄 book_name=${body.book_name} gender=${body.gender} category=${body.category} sign_pattern=${body.sign_pattern} thumb_uri=${body.thumb_uri} roles=${body.roles ?? ""} 简介=${[...String(body.abstract ?? "")].length}字`);
         let data;
         try {
-          data = await apiPost("/api/author/book/create/v0/", body);
+          data = await tomato.apiPost("/api/author/book/create/v0/", body);
         } catch (e) {
           logApp(`[create] 失败：${e.message} 参数=${JSON.stringify(body)}`);
           throw e;
@@ -1776,7 +754,7 @@ const server = http.createServer(async (req, res) => {
           chapters,
           volumes: localVolumesOf(p, chapters),
           volume_md: md.file,
-          warnings: loadWarnings,
+          warnings: getWarnings(),
         });
         return;
       }
@@ -1785,11 +763,11 @@ const server = http.createServer(async (req, res) => {
       case "GET /api/volumes": {
         const bookId = url.searchParams.get("book_id") || "";
         if (!bookId) throw new TomatoApiError(-2, "请先指定 book_id");
-        const volumes = await fetchRemoteVolumes(bookId);
+        const volumes = await tomato.fetchRemoteVolumes(bookId);
         json(res, 200, {
           volumes: volumes.map((v) => ({
             volume_id: String(v.volume_id ?? ""),
-            volume_name: volNameOf(v),
+            volume_name: tomato.volNameOf(v),
             item_count: Number(v.item_count ?? 0),
             can_delete: Boolean(v.can_delete),
           })),
@@ -1804,7 +782,7 @@ const server = http.createServer(async (req, res) => {
         const names = Array.isArray(body.volume_names) ? body.volume_names : [];
         if (!bookId) throw new TomatoApiError(-2, "缺少 book_id");
         if (!names.length) throw new TomatoApiError(-2, "没有本地卷可对照（书目录里没有卷.md，也没有卷目录）");
-        const r = await syncVolumes(bookId, names, { dryRun: Boolean(body.dry_run) });
+        const r = await tomato.syncVolumes(bookId, names, { dryRun: Boolean(body.dry_run) });
         logApp(`[volumes] ${body.dry_run ? "预检" : "同步"} 本地卷=${names.join(",")} → ${r.volumes.map((v) => `${v.local}=>${v.volume_id || "(待建)"}(${v.action})`).join(" ")}`);
         json(res, 200, { volumes: r.volumes, actions: r.actions });
         return;
@@ -1816,13 +794,13 @@ const server = http.createServer(async (req, res) => {
         if (!bookId) throw new TomatoApiError(-2, "请先指定 book_id");
         const volumeId = url.searchParams.get("volume_id") || "";
         if (volumeId) {
-          json(res, 200, await fetchChapters(bookId, volumeId));
+          json(res, 200, await tomato.fetchChapters(bookId, volumeId));
           return;
         }
-        const vols = await fetchRemoteVolumes(bookId);
-        const items = await fetchAllChapters(bookId);
+        const vols = await tomato.fetchRemoteVolumes(bookId);
+        const items = await tomato.fetchAllChapters(bookId);
         // 没有卷的书（volume_list 为空）也要能列章
-        if (!vols.length && !items.length) json(res, 200, await fetchChapters(bookId, ""));
+        if (!vols.length && !items.length) json(res, 200, await tomato.fetchChapters(bookId, ""));
         else json(res, 200, items);
         return;
       }
@@ -1844,19 +822,10 @@ const server = http.createServer(async (req, res) => {
         const dir = path.resolve(destRaw);
         fs.mkdirSync(dir, { recursive: true });
         const streaming = Boolean(body.stream);
-        if (streaming)
-          res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
-        const emit = (o) => {
-          if (!streaming) return;
-          try {
-            res.write(JSON.stringify(o) + "\n");
-          } catch {
-            /* 客户端已断开 */
-          }
-        };
+        const { emit } = createNdjson(res, streaming);
         // 章节清单：指定卷取该卷；否则逐卷取全书。番茄 chapter_list 是**新章在前**，
         // 按「卷顺序不变、卷内按第N章升序」重排；带不进编号的标题（番外等）保持原序垫在卷尾。
-        let items = volumeId ? await fetchChapters(bookId, volumeId) : await fetchAllChapters(bookId);
+        let items = volumeId ? await tomato.fetchChapters(bookId, volumeId) : await tomato.fetchAllChapters(bookId);
         items = items.filter((it) => it && (it.item_id ?? it.id));
         const groups = new Map();
         for (const it of items) {
@@ -1880,7 +849,7 @@ const server = http.createServer(async (req, res) => {
         let bookName = "";
         if (mode === "single") {
           try {
-            const bl = await apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
+            const bl = await tomato.apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
             const list = Array.isArray(bl) ? bl : (bl?.book_list ?? bl?.list ?? []);
             bookName = String(list.find((b) => String(b.book_id ?? b.id) === bookId)?.book_name ?? "");
           } catch { /* 拿不到书名就用默认名 */ }
@@ -1899,7 +868,7 @@ const server = http.createServer(async (req, res) => {
           let ok = false;
           let error = null;
           try {
-            const detail = await fetchChapterContent(bookId, itemId);
+            const detail = await tomato.fetchChapterContent(bookId, itemId);
             title = detail.title || title || `第${i + 1}章`;
             let paras = htmlToParas(detail.content);
             // 正文首段常常就是标题行 → 与我们要写的标题重复时去掉
@@ -1964,7 +933,7 @@ const server = http.createServer(async (req, res) => {
         if (!itemId) throw new TomatoApiError(-2, "缺少 item_id");
         const params = { book_id: bookId, item_id: itemId };
         if (body.is_draft) params.is_draft = 1;
-        const data = await apiPost("/api/author/delete_article/v1", params);
+        const data = await tomato.apiPost("/api/author/delete_article/v1", params);
         json(res, 200, { item_id: itemId, data });
         return;
       }
@@ -1993,16 +962,7 @@ const server = http.createServer(async (req, res) => {
         const gapMs = Math.round(gapSec * 1000);
         // stream=1 → 逐章回推进度（NDJSON，一行一个事件），界面据此实时更新状态与日志窗口；不带 stream 时行为不变（一次性回 results）
         const streaming = Boolean(body.stream);
-        if (streaming)
-          res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
-        const emit = (o) => {
-          if (!streaming) return;
-          try {
-            res.write(JSON.stringify(o) + "\n");
-          } catch {
-            /* 客户端已断开 */
-          }
-        };
+        const { emit } = createNdjson(res, streaming);
         const results = [];
         // 停止上传：界面点「⏹ 停止上传」会中断这个请求；客户端一断开就置位，后续章节不再提交
         // （已经发出去的那一次番茄提交收不回来，所以措辞是「当前这一章会提交完」）
@@ -2025,7 +985,7 @@ const server = http.createServer(async (req, res) => {
           const n = String(it.local_volume ?? "").trim();
           if (n && !localNames.includes(n)) localNames.push(n);
         }
-        const volPlan = localNames.length ? await syncVolumes(bookId, localNames) : null;
+        const volPlan = localNames.length ? await tomato.syncVolumes(bookId, localNames) : null;
         if (volPlan) {
           for (const a of volPlan.actions) {
             logApp(`[publish] ${a}`);
@@ -2034,7 +994,7 @@ const server = http.createServer(async (req, res) => {
           logApp(`[publish] 卷对照：${volPlan.volumes.map((v) => `${v.local}→${v.volume_id || "(待建)"}`).join(" ")}`);
         }
         const volNameById = new Map();
-        for (const v of await fetchRemoteVolumes(bookId)) volNameById.set(String(v.volume_id), volNameOf(v));
+        for (const v of await tomato.fetchRemoteVolumes(bookId)) volNameById.set(String(v.volume_id), tomato.volNameOf(v));
         // 番茄没有「移动章节 / 插中间」的接口：新章先按「卷内标题」找番茄已有章节，找到就走更新路径，避免重复追加
         // 标题匹配两级：① 完全同名 ② 去掉「第N章」前缀后同名 —— 第二级保证「发布标题连续编号」改动后仍能对上旧章节
         const remoteByVol = new Map(); // volume_id → { exact: Map(标题 → item_id), core: Map(去序号标题 → item_id) }
@@ -2042,7 +1002,7 @@ const server = http.createServer(async (req, res) => {
           if (!remoteByVol.has(volumeId)) {
             const exact = new Map();
             const core = new Map();
-            for (const c of await fetchChapters(bookId, volumeId)) {
+            for (const c of await tomato.fetchChapters(bookId, volumeId)) {
               const t = String(c.title ?? c.chapter_title ?? "").trim();
               const id = String(c.item_id ?? c.id ?? "");
               if (!t || !id) continue;
@@ -2071,7 +1031,7 @@ const server = http.createServer(async (req, res) => {
             let target = planned;
             if (planned && !planned.volume_id) {
               // 番茄上还没有这个卷 → 此刻建卷（紧接着就发它的第一章，避免同时存在多个空卷）
-              const vid = await ensureRemoteVolume(bookId, lv);
+              const vid = await tomato.ensureRemoteVolume(bookId, lv);
               target = { volume_id: vid, volume_name: lv, action: "已新建" };
               volPlan.map.set(lv, target);
               volNameById.set(vid, lv);
@@ -2094,7 +1054,7 @@ const server = http.createServer(async (req, res) => {
                 volumeId = target.volume_id;
                 volumeName = target.volume_name;
               } else {
-                const draft = await apiPost("/api/author/article/new_article/v0/", {
+                const draft = await tomato.apiPost("/api/author/article/new_article/v0/", {
                   book_id: bookId,
                   need_reuse: 0,
                 });
@@ -2124,13 +1084,13 @@ const server = http.createServer(async (req, res) => {
             // 与官网一致：任一检查请求异常都视为通过、不阻断发布（-3056 次数用尽同理）。
             const checks = {};
             try {
-              checks.base = await preAudit(itemId, contentHtml, 1);
+              checks.base = await tomato.preAudit(itemId, contentHtml, 1);
             } catch (e) {
               checks.base = { error: e.message };
             }
             if (checkType === "full") {
               try {
-                checks.full = await preAudit(itemId, contentHtml, 0);
+                checks.full = await tomato.preAudit(itemId, contentHtml, 0);
               } catch (e) {
                 checks.full = { error: e.message };
               }
@@ -2148,7 +1108,7 @@ const server = http.createServer(async (req, res) => {
                 break;
               }
             }
-            const data = await apiPost("/api/author/publish_article/v0/", {
+            const data = await tomato.apiPost("/api/author/publish_article/v0/", {
               item_id: itemId,
               book_id: bookId,
               content: contentHtml,
@@ -2195,7 +1155,7 @@ const server = http.createServer(async (req, res) => {
       } catch { /* 客户端已断开 */ }
       return;
     }
-    const status = e instanceof TomatoApiError && e.code === -2 ? 400 : 500;
+    const status = e instanceof AppError && e.code === -2 ? 400 : 500;
     json(res, status, { error: e.message, code: e.code ?? null });
   }
 });

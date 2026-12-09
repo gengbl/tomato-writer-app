@@ -1,0 +1,50 @@
+{
+  "appId": "com.fosky.qidianwriter",
+  "productName": "qidian-writer-app",
+  "executableName": "qidian-writer-app",
+  "directories": {
+    "output": "dist-app"
+  },
+  "extraMetadata": {
+    "main": "qidian/electron/main.mjs"
+  },
+  "files": [
+    "qidian/**",
+    "!qidian/data/**",
+    "platforms/**",
+    "package.json"
+  ],
+  "asar": true,
+  "win": {
+    "target": [
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "artifactName": "qidian-writer-app-${version}.exe"
+  },
+  "linux": {
+    "target": [
+      "AppImage"
+    ],
+    "category": "Utility",
+    "artifactName": "qidian-writer-app-${version}.AppImage"
+  },
+  "mac": {
+    "target": [
+      {
+        "target": "dmg",
+        "arch": [
+          "arm64",
+          "x64"
+        ]
+      }
+    ],
+    "category": "public.app-category.productivity",
+    "artifactName": "qidian-writer-app-${version}-${arch}.${ext}",
+    "identity": null
+  }
+}

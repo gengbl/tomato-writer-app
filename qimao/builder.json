@@ -1,0 +1,50 @@
+{
+  "appId": "com.fosky.qimaoWriter",
+  "productName": "qimao-writer-app",
+  "executableName": "qimao-writer-app",
+  "directories": {
+    "output": "dist-app"
+  },
+  "extraMetadata": {
+    "main": "qimao/electron/main.mjs"
+  },
+  "files": [
+    "qimao/**",
+    "!qimao/data/**",
+    "platforms/**",
+    "package.json"
+  ],
+  "asar": true,
+  "win": {
+    "target": [
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "artifactName": "qimao-writer-app-${version}.exe"
+  },
+  "linux": {
+    "target": [
+      "AppImage"
+    ],
+    "category": "Utility",
+    "artifactName": "qimao-writer-app-${version}.AppImage"
+  },
+  "mac": {
+    "target": [
+      {
+        "target": "dmg",
+        "arch": [
+          "arm64",
+          "x64"
+        ]
+      }
+    ],
+    "category": "public.app-category.productivity",
+    "artifactName": "qimao-writer-app-${version}-${arch}.${ext}",
+    "identity": null
+  }
+}

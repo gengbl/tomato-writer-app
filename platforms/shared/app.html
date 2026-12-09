@@ -1,0 +1,936 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>__APP_TITLE__</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--border:#e3e6ea;--text:#24292f;--muted:#6b7280;--dim:#6b7280;--ok:#1a7f37;--err:#cf222e;--warn:#9a6700;--accent:#0969da}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+.wrap{max-width:1080px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0}
+.title-row{display:flex;align-items:baseline;gap:10px;margin-bottom:4px}
+.ver{color:var(--muted);font-size:12px}
+.sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;position:sticky;top:0;background:var(--bg);padding:8px 0;z-index:10}
+.tab{background:transparent;border:1px solid var(--border);color:var(--text);border-radius:6px;padding:7px 14px;cursor:pointer;font-size:13px}
+.tab:hover{filter:brightness(1.05)}
+.tab.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:7px}
+.card h2 .no{background:var(--accent);color:#fff;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex:none}
+.hint{color:var(--muted);font-size:12px}
+button{font:inherit;padding:6px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;cursor:pointer}
+button:hover{background:#f3f4f6}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover{background:#0860c9}
+button.ghost{background:transparent}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input[type=text],select,textarea{font:inherit;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:#fff;color:var(--text)}
+input[type=text]{flex:1;min-width:220px}
+textarea{width:100%;min-height:90px;resize:vertical}
+label.field{display:block;margin-top:10px}
+label.field .lb{display:block;font-size:13px;color:var(--muted);margin-bottom:3px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--err)}
+.kv{font-size:13px;white-space:pre-line;margin-top:6px}
+.msg{font-size:13px;margin-top:8px;white-space:pre-line;word-break:break-all}
+.msg.err{color:var(--err)}.msg.ok{color:var(--ok)}.msg.warn{color:var(--warn)}
+#st-update{font-size:12px}
+#st-update.new,#st-update.ok{color:var(--ok)}
+#st-update.bad{color:var(--err)}
+#st-update a{color:inherit;font-weight:600}
+@keyframes blinkA{50%{opacity:.35}}
+#st-update.blink{animation:blinkA 1.1s infinite}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+th,td{border-bottom:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top}
+th{color:var(--muted);font-weight:600;background:#fafbfc}
+.browse-panel{border:1px solid var(--border);border-radius:8px;margin-top:8px;max-height:300px;overflow:auto;background:#fff}
+.browse-panel .bi{padding:5px 10px;cursor:pointer;display:flex;gap:6px;align-items:center}
+.browse-panel .bi:hover{background:#f0f4f8}
+.browse-panel .path{padding:6px 10px;color:var(--muted);font-size:12px;border-bottom:1px solid var(--border);position:sticky;top:0;background:#fff}
+.bookmark{color:var(--ok);font-size:11px}
+.file-legacy{color:var(--warn);font-size:11px}
+#login-embed{margin-top:10px}
+.warn-note{background:#fff8e6;border:1px solid #f0d78e;border-radius:8px;padding:8px 12px;font-size:13px;color:var(--warn)}
+#log-box{background:#0d1117;color:#c9d1d9;border-radius:8px;padding:10px;font-size:12px;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.empty{color:var(--muted);font-size:13px;padding:14px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="title-row">
+    <h1>__APP_TITLE__</h1>
+    <span class="ver" id="ver"></span>
+    <button id="btn-update" class="ghost" title="到 GitHub 检查是否有新版本（只读，不改动任何东西）">🔄 检测更新</button>
+    <span class="hint" id="st-update"></span>
+    <button id="btn-log" class="ghost" style="margin-left:auto" title="查看诊断日志（app.log 尾部）">📄 诊断日志</button>
+  </div>
+  <div class="sub">本地服务 · 登录凭证读自 <code>.env</code> · 仅监听 127.0.0.1</div>
+  <pre id="log-box" style="display:none;margin-bottom:12px"></pre>
+
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-tab="1">① 登录状态</button>
+    <button class="tab" data-tab="2">② 我的书籍</button>
+    <button class="tab" data-tab="3">③ 创建新书</button>
+    <button class="tab" data-tab="4">④ 加载章节 &amp; 批量发布</button>
+  </div>
+
+  <!-- ① 登录状态 -->
+  <div class="card" id="card-1">
+    <h2><span class="no">1</span>登录状态</h2>
+    <div class="row">
+      <span id="st-cookie"><span class="dot bad"></span>Cookie 缺失</span>
+      <button id="btn-login" class="primary">🔑 登录__PLATFORM_NAME__账号</button>
+      <button id="btn-logout" class="ghost" style="display:none">退出登录</button>
+      <button id="btn-login-cancel" class="ghost" style="display:none">取消登录</button>
+      <button id="btn-status" class="ghost">刷新状态</button>
+    </div>
+    <div class="hint" id="login-hint" style="margin-top:6px"></div>
+    <div class="kv" id="login-line" style="display:none"></div>
+    <div id="login-embed" style="display:none">
+      <div class="hint" id="embed-label"></div>
+    </div>
+  </div>
+
+  <!-- ② 我的书籍 -->
+  <div class="card" id="card-2" style="display:none">
+    <h2><span class="no">2</span>我的书籍</h2>
+    <div class="row">
+      <button id="btn-books" class="primary">🔄 刷新书籍列表</button>
+      <button id="btn-goto-create">✚ 创建新书</button>
+      <span class="hint" id="books-hint">登录后自动加载你在__PLATFORM_NAME__账号下的书籍</span>
+    </div>
+    <div class="msg" id="msg-books"></div>
+    <div id="books-box" style="display:none">
+      <table>
+        <thead><tr><th>书名</th><th>作者</th><th>状态</th><th>字数</th><th>章节数</th><th>最近更新</th></tr></thead>
+        <tbody id="books-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ③ 创建新书 -->
+  <div class="card" id="card-3" style="display:none">
+    <h2><span class="no">3</span>创建新书</h2>
+    <div class="warn-note">⚠️ 提交后会在你的__PLATFORM_NAME__账号下<b>真实创建一本书</b>。若返回需绑定手机号等提示，请按起点/七猫官方页面完成后续步骤。</div>
+    <label class="field"><span class="lb">__CHANNEL_LABEL__</span>
+      <select id="cb-site" style="min-width:200px" title="__CHANNEL_TITLE__">
+        __CHANNEL_OPTIONS__
+      </select>
+    </label>
+    <label class="field"><span class="lb">作品类别</span>
+      <select id="cb-cat"></select>
+    </label>
+    <label class="field"><span class="lb">子类别</span>
+      <select id="cb-subcat"></select>
+    </label>
+    <label class="field"><span class="lb">书名</span>
+      <input type="text" id="cb-title" placeholder="作品名称" maxlength="40">
+    </label>
+    <label class="field"><span class="lb">作品简介（≤500 字）</span>
+      <textarea id="cb-intro" placeholder="作品介绍"></textarea>
+    </label>
+    <div class="row" style="margin-top:12px">
+      <button id="btn-create" class="primary">✚ 创建这本书</button>
+      <span class="hint">分类下拉来自__PLATFORM_NAME__官方建书接口</span>
+    </div>
+    <div class="msg" id="msg-create"></div>
+  </div>
+
+  <!-- ④ 加载章节 & 批量发布 -->
+  <div class="card" id="card-4" style="display:none">
+    <h2><span class="no">4</span>加载章节 &amp; 批量发布</h2>
+    <div class="row">
+      <input type="text" id="bk-dir" placeholder="书目录或单文档路径（md/txt/docx，支持卷结构）">
+      <button id="btn-browse">📂 浏览…</button>
+      <button id="btn-load" class="primary">加载章节</button>
+    </div>
+    <div class="browse-panel" id="browse-panel" style="display:none"></div>
+    <div class="msg" id="msg-chapters"></div>
+    <div id="remote-bar" style="display:none;margin-top:10px">
+      <div class="row">
+        <span>目标书籍</span>
+        <select id="pub-book" style="min-width:200px" title="上传到哪本书（只显示书名）"></select>
+        <button id="btn-pub-books" class="ghost" title="重新拉取账号下的书籍列表">🔄 刷新书籍列表</button>
+        <button id="btn-remote" class="ghost" title="重新拉取远端卷与章节，刷新对应状态">🔄 刷新远端章节</button>
+        <button id="btn-vol-plan" class="ghost" title="只预检、不改动：看本地卷会怎么对上远端的卷（同名复用 / 对不上的按位置认领并改名为本地卷名 / 认领不到才新建）">📋 卷对照预检</button>
+        <span class="hint" id="remote-hint"></span>
+      </div>
+    </div>
+    <div id="chapter-box" style="display:none">
+      <div class="row" style="margin-top:8px">
+        <label class="row" style="gap:4px;cursor:pointer" title="勾选要发布的章节（默认全勾）"><input type="checkbox" id="chk-all" checked>全选</label>
+        <button id="btn-invert" class="ghost" title="反转当前勾选">反选</button>
+        <button id="btn-mdel-sel" class="ghost" style="color:#b3372f" title="__DELETE_CHAPTER_HINT__">🗑 删除所选章节</button>
+        <span class="hint" id="sel-hint"></span>
+      </div>
+      <table>
+        <thead><tr><th style="width:34px"></th><th>卷</th><th>章号</th><th>标题</th><th>字数</th><th style="width:120px">状态</th><th style="width:48px">操作</th></tr></thead>
+        <tbody id="chapter-body"></tbody>
+      </table>
+    </div>
+    <div class="warn-note" id="upload-note" style="margin-top:12px">⏳ 章节上传接口尚未挖到：__PLATFORM_NAME__的章节接口在书籍管理页、需先有书。请先在「③ 创建新书」建一本书，随后我会补全上传。</div>
+    <div class="row" style="margin-top:10px">
+      <button id="btn-publish" disabled title="章节上传接口尚未挖到（需先建书，再逆向书籍管理页章节接口）">⬆ 发布所选</button>
+      <button id="btn-publish-all" disabled title="按章节顺序把全部本地章上传（远端已存在的自动跳过）">⬆ 全书上传</button>
+      <button id="btn-publish-resume" disabled title="先刷新远端，从第一个「远端还没有」的本地章发到结尾；已上传的自动跳过（中途失败后续传用这个）">⏭ 继续上传全书</button>
+      <button id="btn-stop" style="display:none" title="停止发布：当前这一章会提交完，后续不再提交">⏹ 停止发布</button>
+      <span class="hint">间隔</span>
+      <input type="text" id="pub-gap" value="1" style="width:60px;min-width:60px" title="章节间隔秒数（0=不间隔，范围 0~300）">
+      <span class="hint">秒/章</span>
+      <button id="btn-uplog" class="ghost" title="显示/隐藏上传日志" style="margin-left:auto">📜 上传日志</button>
+      <button id="btn-uplog-reset" class="ghost" style="display:none" title="高度恢复为窗口的 1/4">↕ 恢复高度</button>
+      <button id="btn-uplog-close" class="ghost" style="display:none" title="关闭日志窗口（可用旁边的按钮重新打开）">✕ 关闭</button>
+      <button id="btn-uplog-clear" class="ghost" style="display:none" title="清空上传日志">清除</button>
+    </div>
+    <div class="hint" id="upload-hint">先登录，再加载本地书稿</div>
+    <pre id="uplog-body" style="display:none;height:25vh;overflow:auto;resize:vertical;background:#0d1117;color:#c9d1d9;border-radius:8px;padding:10px;font-size:12px;margin-top:8px;white-space:pre-wrap;word-break:break-all"></pre>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.ok === false) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+function msg(el, text, cls) {
+  el.textContent = text || "";
+  el.className = "msg" + (cls ? " " + cls : "");
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// ---------- 标签页 ----------
+let catsLoaded = false;
+function showTab(n) {
+  document.querySelectorAll("#tabs .tab").forEach((b) => b.classList.toggle("active", Number(b.dataset.tab) === n));
+  for (let i = 1; i <= 4; i++) $("card-" + i).style.display = i === n ? "" : "none";
+  if (n === 2) loadBooks();
+  if (n === 3 && !catsLoaded) loadCategories().catch((e) => msg($("msg-create"), `分类加载失败：${e.message}`, "err"));
+  if (n === 4 && uploadReady) {
+    if (!books.length) loadBooks().catch(() => {});
+    else if (chapters.length) loadRemote().catch(() => {});
+  }
+}
+document.querySelectorAll("#tabs .tab").forEach((b) => (b.onclick = () => showTab(Number(b.dataset.tab))));
+
+// ---------- ① 登录 ----------
+let appMode = "console";
+let loggedIn = false;
+let uploadReady = false; // 章节上传是否已落地（/api/status）
+async function loadStatus() {
+  try {
+    const s = await api("/api/status");
+    $("ver").textContent = "v" + (s.version || "?");
+    $("st-cookie").innerHTML = `<span class="dot ${s.cookieOk ? "ok" : "bad"}"></span>Cookie ${s.cookieOk ? "已配置" : "缺失"}`;
+    loggedIn = Boolean(s.cookieOk);
+    $("btn-login").style.display = loggedIn ? "none" : "";
+    $("btn-logout").style.display = loggedIn ? "" : "none";
+    appMode = s.appMode ?? "console";
+    $("login-hint").textContent = appMode === "app"
+      ? `「登录__PLATFORM_NAME__账号」会在本页下方内嵌打开登录页，扫码登录后自动把 Cookie 存入 .env，并显示你的作家后台首页。`
+      : `「登录__PLATFORM_NAME__账号」会弹出一个系统 Chrome 窗口，扫码登录后自动把 Cookie 存入 .env。`;
+    uploadReady = Boolean(s.uploadReady);
+    if (uploadReady) {
+      $("upload-note").style.display = "none";
+      $("btn-publish").disabled = false;
+      $("btn-publish").title = "__PUBLISH_TITLE__";
+      $("btn-publish-all").disabled = false;
+      $("btn-publish-resume").disabled = false;
+      if (chapters.length) $("remote-bar").style.display = "";
+    }
+    return s;
+  } catch (e) { msg($("msg-chapters"), e.message, "err"); return null; }
+}
+$("btn-status").onclick = loadStatus;
+
+let loginPoll = null;
+function setLoginLine(text, cls) {
+  const el = $("login-line");
+  el.style.display = text ? "" : "none";
+  el.textContent = text || "";
+  el.style.color = cls === "ok" ? "var(--ok)" : cls === "err" ? "var(--err)" : "var(--warn)";
+}
+function stopLoginPoll() {
+  if (loginPoll) clearInterval(loginPoll);
+  loginPoll = null;
+  $("btn-login").disabled = false;
+  $("btn-login-cancel").style.display = "none";
+}
+async function pollLogin() {
+  try {
+    const s = await api("/api/login/status");
+    if (s.phase === "waiting") setLoginLine(`⏳ ${s.message || "等待扫码…"}${s.diag ? "\n" + s.diag : ""}`, "warn");
+    else if (s.phase === "done") {
+      stopLoginPoll();
+      setLoginLine(`✅ ${s.message}（共收 ${s.result.cookies} 个 Cookie）`, "ok");
+      if (appMode === "app") $("embed-label").textContent = "✅ 登录成功！下方即你的作家后台首页（登录状态已保持，可直接浏览）";
+      loadStatus();
+    } else if (s.phase === "error") {
+      stopLoginPoll();
+      setLoginLine(`❌ ${s.error}`, "err");
+      if (appMode === "app") hideLoginEmbed();
+    }
+  } catch { /* 服务暂不可用，下轮再试 */ }
+}
+function startLoginPoll() {
+  stopLoginPoll();
+  loginPoll = setInterval(pollLogin, 2000);
+  pollLogin();
+}
+
+// 应用内登录（Electron）：登录页内嵌在本卡下方
+function ensureEmbedWebview(labelText) {
+  const box = $("login-embed");
+  box.style.display = "";
+  let w = $("login-webview");
+  if (!w) {
+    w = document.createElement("webview");
+    w.id = "login-webview";
+    w.setAttribute("partition", "persist:__PLATFORM_ID__-login");
+    w.src = "about:blank";
+    w.style.cssText = "width:100%;height:62vh;min-height:420px;border:1px solid var(--border);border-radius:8px;background:#fff;margin-top:8px";
+    box.appendChild(w);
+  }
+  $("embed-label").textContent = labelText;
+  return w;
+}
+function showLoginEmbed() {
+  return ensureEmbedWebview("🔐 请在下方扫码登录，成功后此区域会显示你的作家后台首页");
+}
+async function showHomeEmbed() {
+  const w = ensureEmbedWebview("✅ 已登录，下方为你的作家后台首页（登录状态已保持）");
+  const id = await waitWebContentsId(w);
+  await api("/api/home/show", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ webContentsId: id }) });
+}
+function hideLoginEmbed() {
+  const w = $("login-webview");
+  if (w) w.remove();
+  $("login-embed").style.display = "none";
+}
+async function waitWebContentsId(w) {
+  for (let i = 0; i < 50; i++) {
+    try {
+      const id = w.getWebContentsId();
+      if (id) return id;
+    } catch { /* 尚未附加 */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("登录视图初始化失败");
+}
+async function startLoginFlow() {
+  $("btn-login").disabled = true;
+  $("btn-login-cancel").style.display = "";
+  setLoginLine(appMode === "app" ? "正在打开登录页…" : "正在打开浏览器…", "warn");
+  try {
+    if (appMode === "app") {
+      const w = showLoginEmbed();
+      const id = await waitWebContentsId(w);
+      await api("/api/login/attach", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ webContentsId: id }) });
+    }
+    await api("/api/login/start", { method: "POST" });
+    startLoginPoll();
+  } catch (e) {
+    stopLoginPoll();
+    setLoginLine(`❌ ${e.message}`, "err");
+    if (appMode === "app") hideLoginEmbed();
+  }
+}
+$("btn-login").onclick = startLoginFlow;
+$("btn-logout").onclick = async () => {
+  if (!confirm(`确定退出__PLATFORM_NAME__账号？退出后需重新扫码登录。`)) return;
+  try {
+    await api("/api/logout", { method: "POST" });
+    setLoginLine("已退出登录。", "warn");
+    await loadStatus();
+    if (appMode === "app") await startLoginFlow();
+  } catch (e) {
+    setLoginLine(`❌ 退出失败：${e.message}`, "err");
+  }
+};
+$("btn-login-cancel").onclick = async () => {
+  try { await api("/api/login/cancel", { method: "POST" }); } catch { /* 忽略，轮询会显示最终状态 */ }
+};
+
+// ---------- ② 我的书籍 ----------
+$("btn-books").onclick = () => loadBooks();
+$("btn-goto-create").onclick = () => showTab(3);
+let books = []; // 账号下的书（id=CBID，界面只显示书名、不显示 ID）
+async function loadBooks() {
+  msg($("msg-books"), "加载中…");
+  try {
+    const r = await api("/api/novels");
+    books = r.books || [];
+    $("books-box").style.display = books.length ? "" : "none";
+    if (!books.length) { msg($("msg-books"), "暂无书籍。点「✚ 创建新书」建一本。", "warn"); fillBookSelect(); return; }
+    msg($("msg-books"), `共 ${books.length} 本`, "ok");
+    $("books-body").innerHTML = books
+      .map((b) => `<tr><td>${esc(b.title)}</td><td>${esc(b.author)}</td><td>${esc(b.status)}</td><td>${esc(b.wordCount)}</td><td>${esc(b.chapterCount)}</td><td>${esc(b.updatedAt)}</td></tr>`)
+      .join("");
+    fillBookSelect();
+  } catch (e) {
+    $("books-box").style.display = "none";
+    msg($("msg-books"), `❌ ${e.message}`, "err");
+  }
+}
+function fillBookSelect() {
+  const sel = $("pub-book");
+  const prev = sel.value;
+  sel.innerHTML = books.length
+    ? books.map((b) => `<option value="${esc(b.id)}">${esc(b.title)}</option>`).join("")
+    : `<option value="">（暂无书籍，请先创建）</option>`;
+  if (prev && books.some((b) => String(b.id) === prev)) sel.value = prev;
+  else if (books.length) sel.value = String(books[0].id);
+}
+
+// ---------- ③ 创建新书 ----------
+let cbCats = [];
+async function loadCategories() {
+  const site = $("cb-site").value;
+  msg($("msg-create"), "分类加载中…");
+  const r = await api("/api/novel-info?site=" + encodeURIComponent(site));
+  cbCats = r.categories || [];
+  $("cb-cat").innerHTML = cbCats.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("") || `<option value="">（无分类）</option>`;
+  fillSubcats();
+  catsLoaded = true;
+  msg($("msg-create"), "");
+}
+function fillSubcats() {
+  const cat = cbCats.find((c) => String(c.id) === $("cb-cat").value);
+  const subs = (cat && cat.subcategories) || [];
+  $("cb-subcat").innerHTML = subs.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("") || `<option value="">（无子类）</option>`;
+}
+$("cb-site").onchange = () => loadCategories().catch((e) => msg($("msg-create"), `分类加载失败：${e.message}`, "err"));
+$("cb-cat").onchange = fillSubcats;
+$("btn-create").onclick = submitCreateBook;
+async function submitCreateBook() {
+  const title = $("cb-title").value.trim();
+  if (!title) return msg($("msg-create"), "请填写书名", "err");
+  const body = {
+    site: Number($("cb-site").value),
+    category: Number($("cb-cat").value || 0),
+    subcategory: Number($("cb-subcat").value || 0),
+    title,
+    intro: $("cb-intro").value.trim(),
+  };
+  if (!body.category) return msg($("msg-create"), "请选择作品类别", "err");
+  msg($("msg-create"), "正在创建…");
+  $("btn-create").disabled = true;
+  try {
+    const r = await api("/api/book/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    msg($("msg-create"), `✅ 建书请求已提交（code=${r.code}）。${r.message || ""} 请到「② 我的书籍」点刷新查看。`, "ok");
+  } catch (e) {
+    msg($("msg-create"), `❌ ${e.message}`, "err");
+  } finally {
+    $("btn-create").disabled = false;
+  }
+}
+
+// ---------- ④ 本地书稿 ----------
+let browseStack = [];
+async function browse(p) {
+  const panel = $("browse-panel");
+  panel.style.display = "";
+  try {
+    const r = await api("/api/browse" + (p ? "?path=" + encodeURIComponent(p) : ""));
+    browseStack.push(r.parent);
+    const base = r.path.endsWith("/") || r.path.endsWith("\\") ? r.path : r.path + "/";
+    let html = `<div class="path">📁 ${esc(r.path)}${r.isBook ? ' <span class="bookmark">（像书目录）</span>' : ""}</div>`;
+    if (r.drives && r.drives.length)
+      html += r.drives.map((d) => `<div class="bi" data-path="${esc(d)}">💽 ${esc(d)}</div>`).join("");
+    if (r.parent) html += `<div class="bi" data-path="${esc(r.parent)}">⬆ 上一级</div>`;
+    html += r.dirs.map((d) => `<div class="bi" data-path="${esc(base + d.name)}">📁 ${esc(d.name)}${d.isBook ? ' <span class="bookmark">📖</span>' : ""}</div>`).join("");
+    html += r.files.map((f) => `<div class="bi" data-file="${esc(base + f.name)}">📄 ${esc(f.name)}${f.legacy ? ' <span class="file-legacy">⚠️ 旧版 .doc，请先另存为 .docx</span>' : ""}</div>`).join("");
+    if (!r.drives?.length && !r.parent && !r.dirs.length && !r.files.length) html += `<div class="bi hint">（空目录）</div>`;
+    panel.innerHTML = html;
+    panel.querySelectorAll(".bi[data-path]").forEach((el) => (el.onclick = () => browse(el.dataset.path)));
+    panel.querySelectorAll(".bi[data-file]").forEach((el) => (el.onclick = () => {
+      if (el.querySelector(".file-legacy")) return; // 旧版 .doc 读不了，点它不关闭面板也不加载（与番茄一致）
+      $("bk-dir").value = el.dataset.file;
+      panel.style.display = "none"; // 选完文档就收起浏览面板，不挡住下面的章节列表
+      loadChapters();
+    }));
+  } catch (e) {
+    panel.innerHTML = `<div class="bi hint" style="color:var(--err)">❌ ${esc(e.message)}</div>`;
+  }
+}
+$("btn-browse").onclick = () => browse($("bk-dir").value.trim() || undefined);
+
+let chapters = [];
+let remoteVols = []; // 远端卷+章节树
+let remoteMap = new Map(); // 本地章下标 → 远端章 {CCID, chaptertitle, …}
+let mSel = new Set(); // 勾选的本地章下标
+let publishing = false;
+let pubAbort = null;
+
+async function loadChapters() {
+  const p = $("bk-dir").value.trim();
+  if (!p) return msg($("msg-chapters"), "请先输入或浏览选择书目录 / 文档", "err");
+  msg($("msg-chapters"), "加载中…");
+  try {
+    const r = await api("/api/book-chapters?path=" + encodeURIComponent(p));
+    chapters = r.chapters || [];
+    mSel = new Set(chapters.map((_, i) => i)); // 默认全勾
+    $("chapter-box").style.display = chapters.length ? "" : "none";
+    renderChapters();
+    const warns = (r.warnings || []).filter(Boolean);
+    let head = `共 ${chapters.length} 章` + (r.volumes?.length ? `，${r.volumes.length} 个卷` : "") + (r.single_doc ? "（单文档拆章）" : "");
+    if (warns.length) head += "\n⚠️ " + warns.join("\n⚠️ ");
+    if (head) msg($("msg-chapters"), head, warns.length ? "err" : "ok");
+    $("upload-hint").textContent = loggedIn ? `已登录；本地 ${chapters.length} 章就绪` : "先登录，再上传";
+    api("/api/book-dir", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dir: p }) }).catch(() => {});
+    if (uploadReady && loggedIn) {
+      $("remote-bar").style.display = "";
+      if (!books.length) loadBooks().then(() => loadRemote()).catch(() => {});
+      else loadRemote().catch((e) => { $("remote-hint").textContent = `远端加载失败：${e.message}`; });
+    }
+  } catch (e) {
+    msg($("msg-chapters"), `❌ ${e.message}`, "err");
+  }
+}
+$("btn-load").onclick = loadChapters;
+$("bk-dir").addEventListener("keydown", (e) => { if (e.key === "Enter") loadChapters(); });
+
+// ---------- ④ 远端章节对照 ----------
+// 标题核心：去掉「第N章/回/节」前缀后再比（本地文件名标题与远端标题常差这个前缀）
+function coreTitle(t) {
+  return String(t ?? "").replace(/^第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章回节]\s*[:：\-—\.、\s]*/, "").trim();
+}
+function matchRemote() {
+  remoteMap = new Map();
+  if (!remoteVols.length) return;
+  // 无卷名的本地章 → 对到「默认卷」（与服务端同规则：第一个正文章卷，否则第一卷）
+  const defaultVol = remoteVols.find((v) => v.volumetype === 1) ?? remoteVols[0];
+  chapters.forEach((c, i) => {
+    const volName = String(c.vol || "").trim();
+    const vol = volName
+      ? remoteVols.find((v) => (v.volumename || v.showtitle || "").trim() === volName)
+      : defaultVol;
+    if (!vol) return;
+    const ct = coreTitle(c.title);
+    let hit = (vol.chapters || []).find((rc) => String(rc.chaptertitle || "").trim() === String(c.title || "").trim());
+    if (!hit && ct) hit = (vol.chapters || []).find((rc) => coreTitle(rc.chaptertitle) === ct);
+    if (hit) remoteMap.set(i, hit);
+  });
+}
+function rowStatus(i) {
+  if (remoteMap.has(i)) return { text: "✅ 已传", color: "var(--ok)" };
+  return { text: "— 未传", color: "" };
+}
+function renderChapters() {
+  const body = $("chapter-body");
+  body.innerHTML = chapters
+    .map((c, i) => {
+      const st = rowStatus(i);
+      const hasRemote = remoteMap.has(i); // 远端有这一章才有得删（删的是远端已上传部分，本地文件不受影响）
+      const delTitle = hasRemote ? "删除这一章在远端已上传的部分；本地文件不受影响" : "远端还没有这一章，无需删除";
+      return `<tr><td><input type="checkbox" data-i="${i}" ${mSel.has(i) ? "checked" : ""}></td><td>${esc(c.vol || "")}</td><td>${esc(c.num ?? "")}</td><td>${esc(c.title || "")}</td><td>${esc(c.wordCount ?? (c.content ? c.content.replace(/\s/g, "").length : ""))}</td><td data-st style="color:${st.color}">${st.text}</td><td><button class="ghost btn-rowdel" data-i="${i}" ${hasRemote && !publishing ? "" : "disabled"} style="color:var(--err)" title="${delTitle}">✕</button></td></tr>`;
+    })
+    .join("");
+  body.querySelectorAll("input[type=checkbox]").forEach((cb) => {
+    cb.onchange = () => {
+      const i = Number(cb.dataset.i);
+      if (cb.checked) mSel.add(i); else mSel.delete(i);
+      updateSelHint();
+    };
+  });
+  body.querySelectorAll("button.btn-rowdel").forEach((btn) => {
+    btn.onclick = () => deleteOneChapter(Number(btn.dataset.i));
+  });
+  $("chk-all").checked = chapters.length > 0 && mSel.size === chapters.length;
+  updateSelHint();
+}
+function updateSelHint() {
+  $("sel-hint").textContent = `已选 ${mSel.size} / ${chapters.length} 章`;
+  $("chk-all").checked = chapters.length > 0 && mSel.size === chapters.length;
+}
+$("chk-all").onchange = () => {
+  if ($("chk-all").checked) mSel = new Set(chapters.map((_, i) => i));
+  else mSel.clear();
+  renderChapters();
+};
+$("btn-invert").onclick = () => {
+  chapters.forEach((_, i) => (mSel.has(i) ? mSel.delete(i) : mSel.add(i)));
+  renderChapters();
+};
+$("pub-book").onchange = () => loadRemote().catch((e) => { $("remote-hint").textContent = `远端加载失败：${e.message}`; });
+$("btn-remote").onclick = () => loadRemote().catch((e) => { $("remote-hint").textContent = `远端加载失败：${e.message}`; });
+
+async function loadRemote() {
+  const bookId = $("pub-book").value;
+  if (!bookId) { $("remote-hint").textContent = "暂无目标书籍"; return; }
+  $("remote-hint").textContent = "远端章节加载中…";
+  const r = await api("/api/remote-chapters?book=" + encodeURIComponent(bookId));
+  remoteVols = r.volumes || [];
+  const nCh = remoteVols.reduce((s, v) => s + (v.chapters?.length || 0), 0);
+  $("remote-hint").textContent = `远端：${remoteVols.length} 卷 ${nCh} 章`;
+  matchRemote();
+  if (chapters.length) renderChapters();
+}
+
+// ---------- ④ 批量发布（NDJSON 流） ----------
+async function apiStream(path, body, onEvent, opts = {}) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: opts.signal,
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    throw new Error(j.error || `HTTP ${r.status}`);
+  }
+  const ct = r.headers.get("content-type") || "";
+  if (!ct.includes("ndjson")) {
+    const j = await r.json();
+    onEvent({ type: "done", results: j.results || [], stopped: Boolean(j.stopped) });
+    return;
+  }
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      try { onEvent(JSON.parse(line)); } catch { /* 半行忽略 */ }
+    }
+  }
+}
+function uplog(text) {
+  const box = $("uplog-body");
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  box.textContent += (box.textContent ? "\n" : "") + text;
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+function setRowState(i, text, color) {
+  const tr = $("chapter-body").children[i];
+  if (!tr) return;
+  const td = tr.querySelector("[data-st]");
+  if (td) { td.textContent = text; td.style.color = color || ""; }
+}
+function setPublishingUI(on) {
+  publishing = on;
+  $("btn-publish").disabled = on || !uploadReady;
+  $("btn-publish-all").disabled = on || !uploadReady;
+  $("btn-publish-resume").disabled = on || !uploadReady;
+  $("btn-mdel-sel").disabled = on;
+  document.querySelectorAll("button.btn-rowdel").forEach((b) => {
+    b.disabled = on || !remoteMap.has(Number(b.dataset.i));
+  });
+  $("btn-stop").style.display = on ? "" : "none";
+  $("btn-load").disabled = on;
+  $("btn-remote").disabled = on;
+  $("btn-browse").disabled = on;
+}
+$("btn-stop").onclick = () => { pubAbort?.abort(); };
+$("btn-publish").onclick = doPublish;
+
+async function doPublish() {
+  if (publishing) return;
+  const sel = [...mSel].sort((a, b) => a - b);
+  if (!sel.length) return msg($("msg-chapters"), "请先勾选要发布的章节", "err");
+  const bookId = $("pub-book").value;
+  const book = books.find((b) => String(b.id) === bookId);
+  if (!book) return msg($("msg-chapters"), "请选择目标书籍（或先刷新书籍列表）", "err");
+  const gap = Math.min(300, Math.max(0, Number($("pub-gap").value) || 0));
+  // 远端不允许重复发布已发布章节（起点 code=30003 / 七猫同规则）→ 已对应到远端的章自动跳过，只发新章
+  const newSel = sel.filter((i) => !remoteMap.has(i));
+  const skippedSel = sel.filter((i) => remoteMap.has(i));
+  skippedSel.forEach((i) => setRowState(i, "⏭ 跳过（远端已有）", "var(--warn)"));
+  if (!newSel.length) {
+    return msg($("msg-chapters"), `勾选的 ${skippedSel.length} 章都已在远端存在（不允许重复发布），已跳过`, "warn");
+  }
+  const items = newSel.map((i) => ({
+    title: chapters[i].title,
+    publishTitle: chapters[i].publishTitle || "", // 带章节号的发布标题（起点用；七猫服务端自动加号、适配层不用它）
+    content: chapters[i].content,
+    vol: chapters[i].vol || "",
+    ccid: "",
+  }));
+  // 单章字数门槛由平台给（起点 1~20000；七猫 1000~50000），超了会被服务端拒绝——先提醒、不拦截
+  const wMin = Number(__CHAP_WORD_MIN__) || 0;
+  const wMax = Number(__CHAP_WORD_MAX__) || 0;
+  const wordOf = (it) => String(it.content).replace(/\s/g, "").length;
+  let warn = "";
+  if (wMax) {
+    const over = items.filter((it) => wordOf(it) > wMax).length;
+    if (over) warn += `\n⚠️ 有 ${over} 章超过 ${wMax} 字，会被拒绝（单章限 ${wMin || 1}~${wMax} 字）。`;
+  }
+  if (wMin) {
+    const under = items.filter((it) => wordOf(it) < wMin).length;
+    if (under) warn += `\n⚠️ 有 ${under} 章不足 ${wMin} 字，会被拒绝（单章限 ${wMin}~${wMax} 字）。`;
+  }
+  const skipNote = skippedSel.length ? `\n（另有 ${skippedSel.length} 章远端已存在，自动跳过）` : "";
+  const volNames = [...new Set(items.map((it) => it.vol).filter(Boolean))];
+  const volNote = volNames.length ? `\n卷对照：${volNames.join("、")}——远端卷名对不上的会按位置认领并改名为本地卷名（认领不到才新建）。` : "";
+  if (!confirm(`将 ${items.length} 章发布到《${book.title}》？\n每章间隔 ${gap} 秒；__PUBLISH_RULE_NOTE__。${skipNote}${volNote}${warn}`)) return;
+
+  $("uplog-body").style.display = "";
+  setUplogControls(true);
+  setPublishingUI(true);
+  pubAbort = new AbortController();
+  uplog(`▶ 开始发布 ${items.length} 章到《${book.title}》（间隔 ${gap} 秒，${new Date().toLocaleTimeString()}）${skipNote}`);
+  const rowOf = (evIdx) => newSel[evIdx - 1];
+  try {
+    await apiStream(
+      "/api/publish",
+      { book_id: book.id, booktitle: book.title, items, gap_sec: gap, stream: 1 },
+      (ev) => {
+        if (ev.type === "chap") {
+          const i = rowOf(ev.i);
+          if (ev.action === "start") {
+            setRowState(i, "⏳ 提交中…", "var(--warn)");
+            uplog(`  [${ev.i}/${ev.total}] ${ev.title} …`);
+          } else {
+            if (ev.ok) {
+              setRowState(i, ev.updated ? "✅ 已更新" : "✅ 已发布", "var(--ok)");
+              uplog(`  [${ev.i}/${ev.total}] ✅ ${ev.title}${ev.updated ? "（更新）" : ""}（${ev.words ?? "?"} 字）${ev.volume ? "→ " + ev.volume : ""}`);
+            } else {
+              setRowState(i, "❌ 失败", "var(--err)");
+              uplog(`  [${ev.i}/${ev.total}] ❌ ${ev.title}：${ev.error}`);
+            }
+          }
+        } else if (ev.type === "log") uplog(ev.text);
+        else if (ev.type === "error") uplog("❌ 服务端中断：" + ev.error);
+        else if (ev.type === "done") {
+          const rs = ev.results || [];
+          const okN = rs.filter((r) => r.ok).length;
+          const failN = rs.length - okN;
+          const rest = items.length - rs.length;
+          uplog(ev.stopped
+            ? `⏸ 已停止：成功 ${okN}、失败 ${failN}${rest > 0 ? `、未提交 ${rest}` : ""}`
+            : `✅ 发布结束：成功 ${okN}、失败 ${failN}`);
+        }
+      },
+      { signal: pubAbort.signal }
+    );
+  } catch (e) {
+    if (e.name === "AbortError") {
+      uplog("⏸ 收到停止请求（当前这一章会提交完，后续不再提交）");
+      newSel.forEach((i) => {
+        const tr = $("chapter-body").children[i];
+        const td = tr?.querySelector("[data-st]");
+        if (td && td.textContent.startsWith("⏳")) setRowState(i, "⏸ 已中断", "var(--warn)");
+      });
+    } else {
+      uplog("❌ " + e.message);
+      msg($("msg-chapters"), `❌ 发布失败：${e.message}`, "err");
+    }
+  } finally {
+    setPublishingUI(false);
+    pubAbort = null;
+    loadRemote().catch(() => { /* 刷新失败不影响已发布结果 */ });
+  }
+}
+function setUplogControls(visible) {
+  $("btn-uplog-clear").style.display = visible ? "" : "none";
+  $("btn-uplog-reset").style.display = visible ? "" : "none";
+  $("btn-uplog-close").style.display = visible ? "" : "none";
+}
+$("btn-uplog").onclick = () => {
+  const box = $("uplog-body");
+  const show = box.style.display === "none";
+  box.style.display = show ? "" : "none";
+  setUplogControls(show);
+  if (show) box.scrollTop = box.scrollHeight;
+};
+$("btn-uplog-clear").onclick = () => { $("uplog-body").textContent = ""; };
+$("btn-uplog-reset").onclick = () => { $("uplog-body").style.height = "25vh"; }; // 恢复成窗口高度的 1/4
+$("btn-uplog-close").onclick = () => { $("uplog-body").style.display = "none"; setUplogControls(false); };
+
+// ---------- GitHub 新版本检测（与番茄同构；启动时静默自动检查，只有新版本才提示） ----------
+let __updateAutoChecked = false;
+async function checkUpdate(silent = false) {
+  const btn = $("btn-update"), el = $("st-update");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  if (!silent) { el.textContent = "检测中…"; el.classList.remove("new", "ok", "bad", "blink"); }
+  try {
+    const r = await api("/api/update-check" + (silent ? "" : "?force=1"));
+    el.classList.remove("new", "ok", "bad", "blink");
+    if (!r.ok) {
+      if (!silent) { el.textContent = "❌ " + (r.error || "检测失败"); el.classList.add("bad"); }
+    } else if (!r.latest) {
+      if (!silent) el.textContent = r.note || "GitHub 上还没有发布过版本";
+    } else if (r.hasUpdate) {
+      el.innerHTML = `🎉 有新版本 <a href="#" id="st-update-link">${esc(r.latest)}</a>（当前 ${esc(r.current)}）`;
+      el.classList.add("new");
+      if (!silent) el.classList.add("blink");
+      const link = $("st-update-link");
+      if (link) link.onclick = (e) => { e.preventDefault(); window.open(r.url, "_blank"); };
+      el.title = r.guideFile ? `新版使用说明已下载：${r.guideFile}` : (r.guideError ? `使用说明下载失败：${r.guideError}（可在发布页手动下载）` : "");
+    } else if (!silent) {
+      el.textContent = `✅ 已是最新（${esc(r.current)}）`;
+      el.classList.add("ok");
+    }
+  } catch (e) {
+    if (!silent) { el.textContent = "❌ " + e.message; el.classList.add("bad"); }
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("btn-update").onclick = () => checkUpdate(false);
+
+// ---------- ④ 刷新书籍列表 / 卷对照预检 / 全书上传 / 继续上传 / 删除章节 ----------
+$("btn-pub-books").onclick = () => loadBooks();
+
+$("btn-vol-plan").onclick = async () => {
+  if (!uploadReady || publishing) return;
+  const bookId = $("pub-book").value;
+  if (!bookId) return msg($("msg-chapters"), "请先选择目标书籍", "err");
+  const names = [...new Set(chapters.map((c) => String(c.vol || "").trim()).filter(Boolean))];
+  $("btn-vol-plan").disabled = true;
+  try {
+    // 后端 dry-run：同名复用 / 按位置认领并改名 / 待新建（与发布时同一套对照规则，只出计划不改动）
+    const r = await api("/api/volumes/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ book_id: bookId, volume_names: names, dry_run: 1 }),
+    });
+    const lines = (r.volumes || []).map((v) => {
+      if (v.action === "复用同名卷") return `本地卷「${v.local}」→ 远端已有同名卷，直接复用`;
+      if (v.action === "待新建") return `本地卷「${v.local}」→ 远端没有可认领的卷，将在发布该卷第一章时新建`;
+      return `本地卷「${v.local}」→ 将把远端卷「${v.volumename || "(空名)"}」改名为「${v.local}」`;
+    });
+    if (!lines.length) lines.push("(本地书稿未声明卷，章节将发到默认卷)");
+    $("uplog-body").style.display = "";
+    setUplogControls(true);
+    uplog("📋 卷对照预检（只预检、不改动；改名会在发布时真正执行）：\n" + lines.map((l) => "  " + l).join("\n"));
+    msg($("msg-chapters"), `卷预检完成：${(r.volumes || []).length} 个本地卷（改名在发布时执行）`, "ok");
+  } catch (e) {
+    msg($("msg-chapters"), "❌ 卷预检失败：" + e.message, "err");
+  } finally {
+    $("btn-vol-plan").disabled = false;
+  }
+};
+
+$("btn-publish-all").onclick = () => {
+  if (publishing) return;
+  if (!chapters.length) return msg($("msg-chapters"), "请先加载本地书稿章节", "err");
+  mSel = new Set(chapters.map((_, i) => i)); // 全选
+  renderChapters();
+  doPublish();
+};
+
+$("btn-publish-resume").onclick = async () => {
+  if (publishing) return;
+  const bookId = $("pub-book").value;
+  if (!bookId) return msg($("msg-chapters"), "请先选择目标书籍", "err");
+  if (!chapters.length) return msg($("msg-chapters"), "请先加载本地书稿章节", "err");
+  msg($("msg-chapters"), "先刷新远端章节，找出还没上传的…", "warn");
+  try { await loadRemote(); } catch (e) { return msg($("msg-chapters"), "刷新远端失败：" + e.message, "err"); }
+  const start = chapters.findIndex((_, i) => !remoteMap.has(i));
+  if (start === -1) return msg($("msg-chapters"), "全部章节远端都已存在，无需再传", "ok");
+  mSel = new Set(chapters.slice(start).map((_, k) => start + k));
+  renderChapters();
+  $("uplog-body").style.display = "";
+  setUplogControls(true);
+  uplog(`⏭ 继续上传：从第 ${start + 1} 章「${chapters[start].title}」开始（前面 ${start} 章远端已有，跳过）`);
+  doPublish();
+};
+
+// 单章删除：行内「🗑 删除」按钮 → 只删这一章在远端已上传的部分（本地文件不受影响），与「删除所选章节」同一条接口
+async function deleteOneChapter(i) {
+  if (publishing) return;
+  const bookId = $("pub-book").value;
+  const book = books.find((b) => String(b.id) === bookId);
+  if (!book) return msg($("msg-chapters"), "请先选择目标书籍", "err");
+  const hit = remoteMap.get(i);
+  if (!hit) return; // 远端没有这一章（按钮本应禁用，兜底）
+  const c = chapters[i];
+  const title = String(c?.title ?? "");
+  if (!confirm(`将从《${book.title}》删除章节「${title}」在远端已上传的部分？\n（__DELETE_CONFIRM_NOTE__）\n破坏性操作，确定继续？`)) return;
+  msg($("msg-chapters"), "删除中…");
+  try {
+    const r = await api("/api/chapters/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ book_id: book.id, ccids: [hit.CCID] }),
+    });
+    if (r.deleted) {
+      msg($("msg-chapters"), `已删除「${title}」`, "ok");
+      uplog(`🗑 已删除远端章节「${title}」`);
+    } else {
+      const errText = r.results?.[0]?.error || "未知错误";
+      msg($("msg-chapters"), `❌ 删除失败：${errText}`, "err");
+      uplog(`🗑 删除「${title}」失败：${errText}`);
+    }
+    await loadRemote().catch(() => {}); // 刷新远端对照，该行状态变回「— 未传」
+  } catch (e) {
+    msg($("msg-chapters"), "❌ 删除失败：" + e.message, "err");
+  }
+}
+
+$("btn-mdel-sel").onclick = async () => {
+  if (publishing) return;
+  const bookId = $("pub-book").value;
+  const book = books.find((b) => String(b.id) === bookId);
+  if (!book) return msg($("msg-chapters"), "请先选择目标书籍", "err");
+  const sel = [...mSel].sort((a, b) => a - b);
+  const targets = sel.map((i) => remoteMap.get(i)).filter(Boolean); // 勾选章对应的远端章
+  if (!targets.length) return msg($("msg-chapters"), "勾选的章节在远端都不存在（没有可删除的）", "warn");
+  const skipped = sel.length - targets.length;
+  if (!confirm(`将从《${book.title}》删除 ${targets.length} 个已上传章节？\n（__DELETE_CONFIRM_NOTE__）\n${skipped ? `另有 ${skipped} 个勾选章远端不存在，将跳过。\n` : ""}破坏性操作，确定继续？`)) return;
+  msg($("msg-chapters"), "删除中…");
+  try {
+    const r = await api("/api/chapters/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ book_id: book.id, ccids: targets.map((x) => x.CCID) }),
+    });
+    msg($("msg-chapters"), `已删除 ${r.deleted}/${r.total} 章${r.failed ? `（失败 ${r.failed}）` : ""}`, r.failed ? "warn" : "ok");
+    await loadRemote().catch(() => {});
+  } catch (e) {
+    msg($("msg-chapters"), "❌ 删除失败：" + e.message, "err");
+  }
+};
+
+// ---------- 诊断日志 ----------
+$("btn-log").onclick = async () => {
+  const box = $("log-box");
+  if (box.style.display !== "none") { box.style.display = "none"; return; }
+  try {
+    const r = await api("/api/log");
+    box.textContent = r.text;
+    box.style.display = "";
+  } catch (e) { box.textContent = "读取失败：" + e.message; box.style.display = ""; }
+};
+
+// ---------- 初始化 ----------
+(async () => {
+  showTab(1);
+  window.__updateAutoChecked = true;
+  checkUpdate(true); // 启动静默自动检查：只有有新版本才提示（不 await、不阻塞首屏）
+  const st = await loadStatus().catch(() => null);
+  api("/api/book-dir")
+    .then((r) => { if (r.dir) $("bk-dir").value = r.dir; })
+    .catch(() => {});
+  const initLogin = await api("/api/login/status").catch(() => null);
+  if (initLogin) {
+    if (initLogin.phase === "waiting" || initLogin.phase === "saving") {
+      $("btn-login").disabled = true;
+      $("btn-login-cancel").style.display = "";
+      startLoginPoll();
+    } else if (initLogin.phase === "done") setLoginLine(`✅ ${initLogin.message}`, "ok");
+    else if (initLogin.phase === "error") setLoginLine(`❌ ${initLogin.error}`, "err");
+  }
+  // 未登录时自动打开登录页；已登录时自动显示作家后台首页（均为应用版）
+  const idle = !initLogin || initLogin.phase === "idle";
+  if (appMode === "app") {
+    if (!loggedIn && idle) startLoginFlow();
+    else if (loggedIn) showHomeEmbed().catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

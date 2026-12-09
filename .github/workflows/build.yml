@@ -19,7 +19,18 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # 三个 app 依次构建（番茄用根配置；起点/七猫各用自己的 builder.json）。
+      # 已知坑：electron-builder 用 --config 打包起点/七猫时可能把根 package.json 掏空
+      # （删 scripts/build 段、改 main），所以每个非番茄构建前先 git checkout 还原根 package.json。
       - run: npx electron-builder --win portable --x64 --publish never
+      - name: 打起点包
+        run: |
+          git checkout -- package.json
+          npx electron-builder --config qidian/builder.json --win portable --x64 --publish never
+      - name: 打七猫包
+        run: |
+          git checkout -- package.json
+          npx electron-builder --config qimao/builder.json --win portable --x64 --publish never
       - name: 失败时把构建日志摘要暴露到 Step Summary（免登录可查）
         if: failure()
         shell: bash
@@ -41,7 +52,16 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # 三个 app 依次构建；非番茄构建前还原根 package.json（electron-builder --config 可能掏空它，见 build-windows 注释）
       - run: npx electron-builder --linux AppImage --publish never
+      - name: 打起点包
+        run: |
+          git checkout -- package.json
+          npx electron-builder --config qidian/builder.json --linux AppImage --publish never
+      - name: 打七猫包
+        run: |
+          git checkout -- package.json
+          npx electron-builder --config qimao/builder.json --linux AppImage --publish never
       - name: 失败时把构建日志摘要暴露到 Step Summary（免登录可查）
         if: failure()
         run: |
@@ -67,10 +87,20 @@ jobs:
       # 未签名包在 Apple Silicon 上浏览器下载后常报「已损坏，应移到废纸篓」，右键打开都救不了；ad-hoc 至少能绕开这个。
       # 注意 `--config.mac.identity=-` 的写法不能加空格（`identity -` 会被解析成 true）。默认 entitlements 已含 disable-library-validation。
       # ad-hoc 万一失败就回退成完全不签名（旧行为），保证 Release 一定有产物。
-      - name: 打 dmg（arm64 + x64，先试 ad-hoc 签名）
+      - name: 打番茄 dmg（arm64 + x64，先试 ad-hoc 签名）
         run: |
           npx electron-builder --mac dmg --arm64 --x64 --publish never --config.mac.identity=- \
             || (echo "::warning::ad-hoc 签名失败，回退为未签名打包" && npx electron-builder --mac dmg --arm64 --x64 --publish never)
+      - name: 打起点 dmg（arm64 + x64，先试 ad-hoc 签名）
+        run: |
+          git checkout -- package.json
+          npx electron-builder --config qidian/builder.json --mac dmg --arm64 --x64 --publish never --config.mac.identity=- \
+            || (echo "::warning::ad-hoc 签名失败，回退为未签名打包" && npx electron-builder --config qidian/builder.json --mac dmg --arm64 --x64 --publish never)
+      - name: 打七猫 dmg（arm64 + x64，先试 ad-hoc 签名）
+        run: |
+          git checkout -- package.json
+          npx electron-builder --config qimao/builder.json --mac dmg --arm64 --x64 --publish never --config.mac.identity=- \
+            || (echo "::warning::ad-hoc 签名失败，回退为未签名打包" && npx electron-builder --config qimao/builder.json --mac dmg --arm64 --x64 --publish never)
       - name: 失败时把构建日志摘要暴露到 Step Summary（免登录可查）
         if: failure()
         run: |
@@ -83,9 +113,10 @@ jobs:
           path: dist-app/*.dmg
 
   # 老 Mac（macOS 10.15）兼容包不在 CI 构建：mac runner 上打 Electron 32 的包不稳定（实测失败），
-  # 需要时在 macOS 本机跑 npm run build:app:mac:legacy（产物名带 macos10.15），手动作为附件上传 Release。
+  # 需要时在 macOS 本机跑 npm run build:app:mac:legacy（番茄）/ build:app:qidian:mac:legacy / build:app:qimao:mac:legacy
+  # （产物名带 macos10.15），手动作为附件上传 Release。
 
-  # 推送 v* 标签（如 v0.1.0）时自动创建 Release 并附带安装包
+  # 推送 v* 标签（如 v0.1.0）时自动创建 Release 并附带安装包（番茄 + 起点 + 七猫，三个 app 同一 Release）
   release:
     needs: [build-windows, build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -116,8 +147,11 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           VER=$(node -p "require('./package.json').version")
-          # 注意：x64-macos10.15.dmg 不在 CI 构建，若用本地包（build:app:mac:legacy）手动上传到 Release，这个白名单项能防止重跑本步骤时被误删
-          KEEP=("tomato-writer-app-$VER.exe" "tomato-writer-app-$VER.AppImage" "tomato-writer-app-$VER-arm64.dmg" "tomato-writer-app-$VER-x64.dmg" "tomato-writer-app-$VER-x64-macos10.15.dmg" "tomato-writer-guide.md")
+          # 注意：x64-macos10.15.dmg 不在 CI 构建，若用本地包（build:app:mac:legacy 等）手动上传到 Release，这些白名单项能防止重跑本步骤时被误删
+          KEEP=("tomato-writer-app-$VER.exe" "tomato-writer-app-$VER.AppImage" "tomato-writer-app-$VER-arm64.dmg" "tomato-writer-app-$VER-x64.dmg" "tomato-writer-app-$VER-x64-macos10.15.dmg" \
+                "qidian-writer-app-$VER.exe" "qidian-writer-app-$VER.AppImage" "qidian-writer-app-$VER-arm64.dmg" "qidian-writer-app-$VER-x64.dmg" "qidian-writer-app-$VER-x64-macos10.15.dmg" \
+                "qimao-writer-app-$VER.exe" "qimao-writer-app-$VER.AppImage" "qimao-writer-app-$VER-arm64.dmg" "qimao-writer-app-$VER-x64.dmg" "qimao-writer-app-$VER-x64-macos10.15.dmg" \
+                "tomato-writer-guide.md")
           REL_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/$TAG" | jq -r .id)
           curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$REL_ID/assets?per_page=100" |
             jq -r '.[] | "\(.id) \(.name)"' | while read -r ID NAME; do

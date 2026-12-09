@@ -1,6 +1,6 @@
 {
   "name": "tomato-writer-web",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
@@ -17,7 +17,24 @@
     "build:app:mac": "electron-builder --mac dmg --arm64 --x64",
     "build:app:mac:local": "electron-builder --mac zip --arm64",
     "build:app:mac:legacy": "electron-builder --mac dmg --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='tomato-writer-app-${version}-x64-macos10.15.dmg'",
-    "build:app:mac:legacy:local": "electron-builder --mac zip --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='tomato-writer-app-${version}-x64-macos10.15.zip'"
+    "build:app:mac:legacy:local": "electron-builder --mac zip --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='tomato-writer-app-${version}-x64-macos10.15.zip'",
+    "start:qidian": "node qidian/server.mjs",
+    "start:qimao": "node qimao/server.mjs",
+    "app:qidian": "electron qidian/electron/main.mjs",
+    "app:qimao": "electron qimao/electron/main.mjs",
+    "build:app:qidian:win": "electron-builder --config qidian/builder.json --win portable --x64 --publish never",
+    "build:app:qidian:linux": "electron-builder --config qidian/builder.json --linux AppImage --publish never",
+    "build:app:qidian:mac": "electron-builder --config qidian/builder.json --mac dmg --arm64 --x64 --publish never",
+    "build:app:qidian:mac:local": "electron-builder --config qidian/builder.json --mac zip --arm64 --publish never",
+    "build:app:qidian:mac:legacy": "electron-builder --config qidian/builder.json --mac dmg --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='qidian-writer-app-${version}-x64-macos10.15.dmg' --publish never",
+    "build:app:qidian:mac:legacy:local": "electron-builder --config qidian/builder.json --mac zip --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='qidian-writer-app-${version}-x64-macos10.15.zip' --publish never",
+    "build:app:qimao:win": "electron-builder --config qimao/builder.json --win portable --x64 --publish never",
+    "build:app:qimao:linux": "electron-builder --config qimao/builder.json --linux AppImage --publish never",
+    "build:app:qimao:mac": "electron-builder --config qimao/builder.json --mac dmg --arm64 --x64 --publish never",
+    "build:app:qimao:mac:local": "electron-builder --config qimao/builder.json --mac zip --arm64 --publish never",
+    "build:app:qimao:mac:legacy": "electron-builder --config qimao/builder.json --mac dmg --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='qimao-writer-app-${version}-x64-macos10.15.dmg' --publish never",
+    "build:app:qimao:mac:legacy:local": "electron-builder --config qimao/builder.json --mac zip --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='qimao-writer-app-${version}-x64-macos10.15.zip' --publish never",
+    "build:cache:warm": "node scripts/warm-build-cache.mjs"
   },
   "dependencies": {
     "puppeteer-core": "^24.0.0"
@@ -36,6 +53,7 @@
       "server.mjs",
       "index.html",
       "electron/**",
+      "platforms/**",
       "package.json"
     ],
     "asar": true,
