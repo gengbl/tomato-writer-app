@@ -46,10 +46,14 @@ label.field .lb{display:block;font-size:13px;color:var(--muted);margin-bottom:3p
 table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
 th,td{border-bottom:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top}
 th{color:var(--muted);font-weight:600;background:#fafbfc}
-.browse-panel{border:1px solid var(--border);border-radius:8px;margin-top:8px;max-height:300px;overflow:auto;background:#fff}
+/* 浏览面板（共享模块 platforms/shared/bookbrowse.js 渲染，亮色主题） */
+.browse-panel{border:1px solid var(--border);border-radius:8px;margin-top:8px;background:#fff;overflow:hidden}
+.browse-panel .path{padding:6px 10px;color:var(--muted);font-size:12px;border-bottom:1px solid var(--border)}
+.browse-panel .browse-list{max-height:260px;overflow:auto;padding:4px 0}
 .browse-panel .bi{padding:5px 10px;cursor:pointer;display:flex;gap:6px;align-items:center}
 .browse-panel .bi:hover{background:#f0f4f8}
-.browse-panel .path{padding:6px 10px;color:var(--muted);font-size:12px;border-bottom:1px solid var(--border);position:sticky;top:0;background:#fff}
+.browse-panel .hint{margin-top:0}
+.browse-panel .browse-actions{display:flex;gap:8px;padding:8px 10px;border-top:1px solid var(--border);justify-content:flex-end}
 .bookmark{color:var(--ok);font-size:11px}
 .file-legacy{color:var(--warn);font-size:11px}
 #login-embed{margin-top:10px}
@@ -147,7 +151,14 @@ th{color:var(--muted);font-weight:600;background:#fafbfc}
       <button id="btn-browse">📂 浏览…</button>
       <button id="btn-load" class="primary">加载章节</button>
     </div>
-    <div class="browse-panel" id="browse-panel" style="display:none"></div>
+    <div class="browse-panel" id="browse-panel" style="display:none">
+      <div class="path" id="browse-path"></div>
+      <div class="browse-list" id="browse-list"></div>
+      <div class="browse-actions">
+        <button id="btn-browse-pick" class="primary">选为书目录并加载章节</button>
+        <button id="btn-browse-close" class="ghost">关闭</button>
+      </div>
+    </div>
     <div class="msg" id="msg-chapters"></div>
     <div id="remote-bar" style="display:none;margin-top:10px">
       <div class="row">
@@ -167,7 +178,7 @@ th{color:var(--muted);font-weight:600;background:#fafbfc}
         <span class="hint" id="sel-hint"></span>
       </div>
       <table>
-        <thead><tr><th style="width:34px"></th><th>卷</th><th>章号</th><th>标题</th><th>字数</th><th style="width:120px">状态</th><th style="width:48px">操作</th></tr></thead>
+        <thead><tr><th style="width:34px"></th><th>卷</th><th>章号</th><th>标题</th><th>字数</th><th style="width:120px">状态</th><th style="width:118px">操作</th></tr></thead>
         <tbody id="chapter-body"></tbody>
       </table>
     </div>
@@ -190,6 +201,7 @@ th{color:var(--muted);font-weight:600;background:#fafbfc}
   </div>
 </div>
 
+<script src="/shared/bookbrowse.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 async function api(path, opts) {
@@ -431,34 +443,20 @@ async function submitCreateBook() {
 }
 
 // ---------- ④ 本地书稿 ----------
-let browseStack = [];
-async function browse(p) {
-  const panel = $("browse-panel");
-  panel.style.display = "";
-  try {
-    const r = await api("/api/browse" + (p ? "?path=" + encodeURIComponent(p) : ""));
-    browseStack.push(r.parent);
-    const base = r.path.endsWith("/") || r.path.endsWith("\\") ? r.path : r.path + "/";
-    let html = `<div class="path">📁 ${esc(r.path)}${r.isBook ? ' <span class="bookmark">（像书目录）</span>' : ""}</div>`;
-    if (r.drives && r.drives.length)
-      html += r.drives.map((d) => `<div class="bi" data-path="${esc(d)}">💽 ${esc(d)}</div>`).join("");
-    if (r.parent) html += `<div class="bi" data-path="${esc(r.parent)}">⬆ 上一级</div>`;
-    html += r.dirs.map((d) => `<div class="bi" data-path="${esc(base + d.name)}">📁 ${esc(d.name)}${d.isBook ? ' <span class="bookmark">📖</span>' : ""}</div>`).join("");
-    html += r.files.map((f) => `<div class="bi" data-file="${esc(base + f.name)}">📄 ${esc(f.name)}${f.legacy ? ' <span class="file-legacy">⚠️ 旧版 .doc，请先另存为 .docx</span>' : ""}</div>`).join("");
-    if (!r.drives?.length && !r.parent && !r.dirs.length && !r.files.length) html += `<div class="bi hint">（空目录）</div>`;
-    panel.innerHTML = html;
-    panel.querySelectorAll(".bi[data-path]").forEach((el) => (el.onclick = () => browse(el.dataset.path)));
-    panel.querySelectorAll(".bi[data-file]").forEach((el) => (el.onclick = () => {
-      if (el.querySelector(".file-legacy")) return; // 旧版 .doc 读不了，点它不关闭面板也不加载（与番茄一致）
-      $("bk-dir").value = el.dataset.file;
-      panel.style.display = "none"; // 选完文档就收起浏览面板，不挡住下面的章节列表
-      loadChapters();
-    }));
-  } catch (e) {
-    panel.innerHTML = `<div class="bi hint" style="color:var(--err)">❌ ${esc(e.message)}</div>`;
-  }
+// 文件夹浏览（点选书目录）+ 加载章节：逻辑在共享模块 platforms/shared/bookbrowse.js（三 app 同源），
+// ★/📖 = 像书目录；📄 点文件名按单文档模式加载。这里只注入本页钩子
+const bookBrowser = createBookBrowser({
+  api,
+  onLoad: () => loadChapters(),
+  onRemember: saveBookDir,
+});
+bookBrowser.bind();
+// 记住书目录：上报服务端存盘（bind() 已挂输入框 change；选中目录/文档时模块也会显式调用）
+function saveBookDir(dir) {
+  const v = String(dir ?? "").trim();
+  if (!v) return;
+  api("/api/book-dir", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dir: v }) }).catch(() => {});
 }
-$("btn-browse").onclick = () => browse($("bk-dir").value.trim() || undefined);
 
 let chapters = [];
 let remoteVols = []; // 远端卷+章节树
@@ -494,6 +492,7 @@ async function loadChapters() {
 }
 $("btn-load").onclick = loadChapters;
 $("bk-dir").addEventListener("keydown", (e) => { if (e.key === "Enter") loadChapters(); });
+// 输入框 change → 记住书目录：由 bookBrowser.bind() 统一挂（见上方共享模块）
 
 // ---------- ④ 远端章节对照 ----------
 // 标题核心：去掉「第N章/回/节」前缀后再比（本地文件名标题与远端标题常差这个前缀）
@@ -528,7 +527,9 @@ function renderChapters() {
       const st = rowStatus(i);
       const hasRemote = remoteMap.has(i); // 远端有这一章才有得删（删的是远端已上传部分，本地文件不受影响）
       const delTitle = hasRemote ? "删除这一章在远端已上传的部分；本地文件不受影响" : "远端还没有这一章，无需删除";
-      return `<tr><td><input type="checkbox" data-i="${i}" ${mSel.has(i) ? "checked" : ""}></td><td>${esc(c.vol || "")}</td><td>${esc(c.num ?? "")}</td><td>${esc(c.title || "")}</td><td>${esc(c.wordCount ?? (c.content ? c.content.replace(/\s/g, "").length : ""))}</td><td data-st style="color:${st.color}">${st.text}</td><td><button class="ghost btn-rowdel" data-i="${i}" ${hasRemote && !publishing ? "" : "disabled"} style="color:var(--err)" title="${delTitle}">✕</button></td></tr>`;
+      // 单章上传/更新按钮（仿番茄 m-up）：远端已有=更新（带 CCID 走更新路径）、没有=全新上传；不参与勾选
+      const upTitle = hasRemote ? "更新平台端已有章节" : "上传到平台端（全新章节）";
+      return `<tr><td><input type="checkbox" data-i="${i}" ${mSel.has(i) ? "checked" : ""}></td><td>${esc(c.vol || "")}</td><td>${esc(c.num ?? "")}</td><td>${esc(c.title || "")}</td><td>${esc(c.wordCount ?? (c.content ? c.content.replace(/\s/g, "").length : ""))}</td><td data-st style="color:${st.color}">${st.text}</td><td style="white-space:nowrap"><button class="ghost btn-rowup" data-i="${i}" ${publishing ? "disabled" : ""} title="${upTitle}">${hasRemote ? "↻ 更新" : "⬆ 上传"}</button> <button class="ghost btn-rowdel" data-i="${i}" ${hasRemote && !publishing ? "" : "disabled"} style="color:var(--err)" title="${delTitle}">✕</button></td></tr>`;
     })
     .join("");
   body.querySelectorAll("input[type=checkbox]").forEach((cb) => {
@@ -540,6 +541,9 @@ function renderChapters() {
   });
   body.querySelectorAll("button.btn-rowdel").forEach((btn) => {
     btn.onclick = () => deleteOneChapter(Number(btn.dataset.i));
+  });
+  body.querySelectorAll("button.btn-rowup").forEach((btn) => {
+    btn.onclick = () => uploadOneChapter(Number(btn.dataset.i));
   });
   $("chk-all").checked = chapters.length > 0 && mSel.size === chapters.length;
   updateSelHint();
@@ -627,25 +631,39 @@ function setPublishingUI(on) {
   document.querySelectorAll("button.btn-rowdel").forEach((b) => {
     b.disabled = on || !remoteMap.has(Number(b.dataset.i));
   });
+  document.querySelectorAll("button.btn-rowup").forEach((b) => {
+    b.disabled = on;
+  });
   $("btn-stop").style.display = on ? "" : "none";
   $("btn-load").disabled = on;
   $("btn-remote").disabled = on;
   $("btn-browse").disabled = on;
 }
 $("btn-stop").onclick = () => { pubAbort?.abort(); };
-$("btn-publish").onclick = doPublish;
+$("btn-publish").onclick = () => doPublish();
 
-async function doPublish() {
+// 单章上传/更新（行内按钮，仿番茄 m-up）：不参与勾选；远端已有这一章 → 带 CCID 走更新路径
+async function uploadOneChapter(i) {
   if (publishing) return;
-  const sel = [...mSel].sort((a, b) => a - b);
+  const bookId = $("pub-book").value;
+  if (!bookId) return msg($("msg-chapters"), "❌ 请先选择目标书籍", "err");
+  doPublish(i);
+}
+
+// oneIdx 传章节下标 → 单章上传/更新模式；不传 → 按勾选批量
+async function doPublish(oneIdx = null) {
+  if (publishing) return;
+  const single = oneIdx !== null;
+  const sel = single ? [oneIdx] : [...mSel].sort((a, b) => a - b);
   if (!sel.length) return msg($("msg-chapters"), "请先勾选要发布的章节", "err");
   const bookId = $("pub-book").value;
   const book = books.find((b) => String(b.id) === bookId);
   if (!book) return msg($("msg-chapters"), "请选择目标书籍（或先刷新书籍列表）", "err");
   const gap = Math.min(300, Math.max(0, Number($("pub-gap").value) || 0));
-  // 远端不允许重复发布已发布章节（起点 code=30003 / 七猫同规则）→ 已对应到远端的章自动跳过，只发新章
-  const newSel = sel.filter((i) => !remoteMap.has(i));
-  const skippedSel = sel.filter((i) => remoteMap.has(i));
+  // 批量：远端不允许重复发布已发布章节（起点 code=30003 / 七猫同规则）→ 已对应到远端的章自动跳过，只发新章。
+  // 单章：不跳过——远端已有就走更新路径（带 CCID）；平台若拒绝（如起点已发布章不能重发），错误照常落到该行与上传日志
+  const newSel = single ? sel : sel.filter((i) => !remoteMap.has(i));
+  const skippedSel = single ? [] : sel.filter((i) => remoteMap.has(i));
   skippedSel.forEach((i) => setRowState(i, "⏭ 跳过（远端已有）", "var(--warn)"));
   if (!newSel.length) {
     return msg($("msg-chapters"), `勾选的 ${skippedSel.length} 章都已在远端存在（不允许重复发布），已跳过`, "warn");
@@ -655,7 +673,7 @@ async function doPublish() {
     publishTitle: chapters[i].publishTitle || "", // 带章节号的发布标题（起点用；七猫服务端自动加号、适配层不用它）
     content: chapters[i].content,
     vol: chapters[i].vol || "",
-    ccid: "",
+    ccid: single && remoteMap.has(i) ? String(remoteMap.get(i).CCID ?? "") : "",
   }));
   // 单章字数门槛由平台给（起点 1~20000；七猫 1000~50000），超了会被服务端拒绝——先提醒、不拦截
   const wMin = Number(__CHAP_WORD_MIN__) || 0;
@@ -673,13 +691,18 @@ async function doPublish() {
   const skipNote = skippedSel.length ? `\n（另有 ${skippedSel.length} 章远端已存在，自动跳过）` : "";
   const volNames = [...new Set(items.map((it) => it.vol).filter(Boolean))];
   const volNote = volNames.length ? `\n卷对照：${volNames.join("、")}——远端卷名对不上的会按位置认领并改名为本地卷名（认领不到才新建）。` : "";
-  if (!confirm(`将 ${items.length} 章发布到《${book.title}》？\n每章间隔 ${gap} 秒；__PUBLISH_RULE_NOTE__。${skipNote}${volNote}${warn}`)) return;
+  const head = single
+    ? `确认${items[0].ccid ? "更新" : "全新上传"}章节「${items[0].publishTitle || items[0].title}」到《${book.title}》？${warn}`
+    : `将 ${items.length} 章发布到《${book.title}》？\n每章间隔 ${gap} 秒；__PUBLISH_RULE_NOTE__。${skipNote}${volNote}${warn}`;
+  if (!confirm(head)) return;
 
   $("uplog-body").style.display = "";
   setUplogControls(true);
   setPublishingUI(true);
   pubAbort = new AbortController();
-  uplog(`▶ 开始发布 ${items.length} 章到《${book.title}》（间隔 ${gap} 秒，${new Date().toLocaleTimeString()}）${skipNote}`);
+  uplog(single
+    ? `▶ 单章${items[0].ccid ? "更新" : "上传"}「${items[0].publishTitle || items[0].title}」到《${book.title}》（${new Date().toLocaleTimeString()}）`
+    : `▶ 开始发布 ${items.length} 章到《${book.title}》（间隔 ${gap} 秒，${new Date().toLocaleTimeString()}）${skipNote}`);
   const rowOf = (evIdx) => newSel[evIdx - 1];
   try {
     await apiStream(

@@ -16,15 +16,10 @@ import { fileURLToPath } from "node:url";
 import { AppError } from "./errors.mjs";
 import { createEnvStore } from "./env.mjs";
 import {
-  isAuxDoc,
-  CHAPTER_DIR_RE,
-  FLAT_FILE_RE,
-  NOVEL_FILE_RE,
-  DOC_LEGACY_RE,
   listBookChapters,
-  readVolumeMd,
   localVolumesOf,
-  getWarnings,
+  browseDir,
+  bookChaptersPayload,
 } from "./book.mjs";
 
 const ROOT = globalThis.__APP_ROOT__;
@@ -451,6 +446,12 @@ export function createAppServer({ createPlatform, defaultPort, appTitle }) {
         );
         return;
       }
+      // 共享前端模块：浏览/加载章节逻辑（与番茄同源，文件就在本目录）
+      if (req.method === "GET" && url.pathname === "/shared/bookbrowse.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(globalThis.__BOOKBROWSE_JS__ ?? fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "bookbrowse.js")));
+        return;
+      }
 
       switch (`${req.method} ${url.pathname}`) {
         case "GET /api/status": {
@@ -546,83 +547,17 @@ export function createAppServer({ createPlatform, defaultPort, appTitle }) {
           return;
         }
 
-        // 目录浏览（与番茄版同构：子目录标「是否像书目录」、可点文档、Windows 盘符）
+        // 目录浏览（与番茄版共用 book.mjs 的 browseDir：子目录标「是否像书目录」、可点文档、Windows 盘符）
         case "GET /api/browse": {
-          let p = path.resolve(url.searchParams.get("path") || os.homedir());
-          let fromFile = false;
-          try {
-            if (fs.statSync(p).isFile()) {
-              p = path.dirname(p);
-              fromFile = true;
-            }
-          } catch { /* 不存在则下面报错 */ }
-          if (!fs.existsSync(p) || !fs.statSync(p).isDirectory())
-            throw new AppError(-1, `目录不存在：${p}`);
-          const isBookDir = (dir) => {
-            try {
-              const sub = fs.readdirSync(dir, { withFileTypes: true });
-              return (
-                sub.some((s) => s.isFile() && s.name === ".articlewriter-meta.json") ||
-                sub.some((s) => s.isDirectory() && CHAPTER_DIR_RE.test(s.name)) ||
-                sub.some((s) => s.isFile() && FLAT_FILE_RE.test(s.name))
-              );
-            } catch {
-              return false;
-            }
-          };
-          let dirs = [];
-          try {
-            dirs = fs
-              .readdirSync(p, { withFileTypes: true })
-              .filter((e) => e.isDirectory() && !e.name.startsWith("."))
-              .map((e) => ({ name: e.name, isBook: isBookDir(path.join(p, e.name)) }))
-              .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-          } catch { /* 无权限则空列表 */ }
-          let files = [];
-          try {
-            files = fs
-              .readdirSync(p, { withFileTypes: true })
-              .filter(
-                (e) =>
-                  e.isFile() && !e.name.startsWith(".") && !isAuxDoc(e.name) && (NOVEL_FILE_RE.test(e.name) || DOC_LEGACY_RE.test(e.name))
-              )
-              .map((e) => ({ name: e.name, legacy: DOC_LEGACY_RE.test(e.name) }))
-              .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-          } catch { /* 无权限则空列表 */ }
-          const drives =
-            process.platform === "win32"
-              ? Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i) + ":\\").filter((d) => {
-                  try {
-                    return fs.existsSync(d);
-                  } catch {
-                    return false;
-                  }
-                })
-              : [];
-          let parent = path.dirname(p);
-          if (parent === p) parent = null;
-          json(res, 200, { path: p, parent, drives, isBook: isBookDir(p), from_file: fromFile, dirs, files });
+          json(res, 200, browseDir(url.searchParams.get("path")));
           return;
         }
 
-        // 本地章节加载（三平台共用解析核心：嵌套/平铺/单文档自动分流）
+        // 本地章节加载（三平台共用 book.mjs 的 bookChaptersPayload：嵌套/平铺/单文档自动分流）
         case "GET /api/book-chapters": {
           const p = url.searchParams.get("path");
           if (!p) throw new AppError(-2, "请先指定书目录或文档");
-          const chapters = listBookChapters(p);
-          const md = readVolumeMd(p);
-          let singleDoc = false;
-          try {
-            singleDoc = fs.statSync(p).isFile();
-          } catch { /* 不存在时 listBookChapters 已经报过错 */ }
-          json(res, 200, {
-            path: p,
-            single_doc: singleDoc,
-            chapters,
-            volumes: localVolumesOf(p, chapters),
-            volume_md: md.file,
-            warnings: getWarnings(),
-          });
+          json(res, 200, bookChaptersPayload(p));
           return;
         }
 

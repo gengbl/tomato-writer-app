@@ -18,21 +18,14 @@ import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
 import { AppError } from "./platforms/shared/errors.mjs";
 import {
-  isAuxDoc,
-  CHAPTER_DIR_RE,
-  FLAT_FILE_RE,
-  NOVEL_FILE_RE,
-  DOC_LEGACY_RE,
   chapterCore,
-  listBookChapters,
-  readVolumeMd,
-  localVolumesOf,
   htmlToParas,
   safeFileName,
   chapterNumOf,
   textToDocx,
   mdToHtml,
-  getWarnings,
+  browseDir,
+  bookChaptersPayload,
 } from "./platforms/shared/book.mjs";
 import { createNdjson } from "./platforms/shared/stream.mjs";
 import { createTomatoPlatform, TomatoApiError } from "./platforms/tomato.mjs";
@@ -461,6 +454,12 @@ const server = http.createServer(async (req, res) => {
       res.end(globalThis.__INDEX_HTML__ ?? fs.readFileSync(path.join(__dirname(), "index.html")));
       return;
     }
+    // 共享前端模块：浏览/加载章节逻辑（三 app 同源；单文件 exe 打包时经 __BOOKBROWSE_JS__ 内嵌注入）
+    if (req.method === "GET" && url.pathname === "/shared/bookbrowse.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(globalThis.__BOOKBROWSE_JS__ ?? fs.readFileSync(path.join(__dirname(), "platforms/shared/bookbrowse.js")));
+      return;
+    }
 
     switch (`${req.method} ${url.pathname}`) {
       // Token / Cookie 状态 + 建书额度预检
@@ -670,92 +669,18 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // 文件夹浏览：列子目录并标记「书目录」（含 .articlewriter-meta.json 或 第NN章-* 章节目录）
+      // 文件夹浏览：列子目录并标记「书目录」、可点文档、Windows 盘符（逻辑在 book.mjs 的 browseDir，三平台共用）
       // 不指定路径时从用户主目录开始浏览（不设默认书目录，由用户点选）
       case "GET /api/browse": {
-        let p = path.resolve(url.searchParams.get("path") || os.homedir());
-        let fromFile = false;
-        try {
-          if (fs.statSync(p).isFile()) {
-            p = path.dirname(p); // 当前值是文档（单文档模式）→ 列它所在目录
-            fromFile = true;
-          }
-        } catch { /* 不存在则下面报错 */ }
-        if (!fs.existsSync(p) || !fs.statSync(p).isDirectory())
-          throw new TomatoApiError(-1, `目录不存在：${p}`);
-        const isBookDir = (dir) => {
-          try {
-            const sub = fs.readdirSync(dir, { withFileTypes: true });
-            return (
-              sub.some((s) => s.isFile() && s.name === ".articlewriter-meta.json") ||
-              sub.some((s) => s.isDirectory() && CHAPTER_DIR_RE.test(s.name)) ||
-              sub.some((s) => s.isFile() && FLAT_FILE_RE.test(s.name)) // 平铺结构：直接放章节文件
-            );
-          } catch {
-            return false;
-          }
-        };
-        let entries = [];
-        try {
-          entries = fs
-            .readdirSync(p, { withFileTypes: true })
-            .filter((e) => e.isDirectory() && !e.name.startsWith("."))
-            .map((e) => ({ name: e.name, isBook: isBookDir(path.join(p, e.name)) }))
-            .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-        } catch {
-          /* 无权限则空列表 */
-        }
-        // 可点的文档：单文档模式（整本一个文件）或平铺的章节文件，直接点文件名即可加载
-        // 卷.md、大纲/设定这类辅助文件不算「可点的正文文档」
-        let files = [];
-        try {
-          files = fs
-            .readdirSync(p, { withFileTypes: true })
-            .filter(
-              (e) =>
-                e.isFile() && !e.name.startsWith(".") && !isAuxDoc(e.name) && (NOVEL_FILE_RE.test(e.name) || DOC_LEGACY_RE.test(e.name))
-            )
-            .map((e) => ({ name: e.name, legacy: DOC_LEGACY_RE.test(e.name) }))
-            .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-        } catch {
-          /* 无权限则空列表 */
-        }
-        // Windows：列出可用磁盘（C:\、D:\…），供界面一键切换盘符；到盘根时 parent 置空
-        const drives =
-          process.platform === "win32"
-            ? Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i) + ":\\").filter((d) => {
-                try {
-                  return fs.existsSync(d);
-                } catch {
-                  return false; // 光驱无盘/异常盘符不影响浏览
-                }
-              })
-            : [];
-        let parent = path.dirname(p);
-        if (parent === p) parent = null; // 已到盘根（C:\ 的 dirname 还是 C:\）
-        json(res, 200, { path: p, parent, drives, isBook: isBookDir(p), from_file: fromFile, dirs: entries, files });
+        json(res, 200, browseDir(url.searchParams.get("path")));
         return;
       }
 
-      // 从本地加载章节：书目录（articlewriter 嵌套 / 平铺一文件一章）或单个文档（整本一个文件，按「第N章」拆章）
-      // 顺带给出本地卷清单与加载提醒（旧版 .doc、被忽略的开头等）
+      // 从本地加载章节：书目录（嵌套 / 平铺）或单个文档（按「第N章」拆章），逻辑在 book.mjs 的 bookChaptersPayload
       case "GET /api/book-chapters": {
         const p = url.searchParams.get("path");
         if (!p) throw new TomatoApiError(-2, "请先指定书目录或文档（第 4 步输入路径或点「浏览」选择）");
-        const chapters = listBookChapters(p);
-        const md = readVolumeMd(p);
-        let singleDoc = false;
-        try {
-          singleDoc = fs.statSync(p).isFile();
-        } catch { /* 不存在时 listBookChapters 已经报过错 */ }
-        json(res, 200, {
-          path: p,
-          single_doc: singleDoc,
-          chapters,
-          volumes: localVolumesOf(p, chapters),
-          volume_md: md.file,
-          warnings: getWarnings(),
-        });
+        json(res, 200, bookChaptersPayload(p));
         return;
       }
 

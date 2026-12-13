@@ -803,6 +803,29 @@ if (!app.requestSingleInstanceLock()) {
               Buffer.from("b5da31d5c220bcd70a0ad5e2cac72047424b20b1e0c2ebb5c4d5fdcec4a1a30a", "hex") // GBK：「第1章 甲\n\n这是 GBK 编码的正文。\n」
             );
             fs.writeFileSync(path.join(dir, "编码", "u16.txt"), Buffer.from("\ufeff第1章 乙\n\n这是 UTF-16 编码的正文。\n", "utf16le"));
+            // 连写标题夹具：「第一卷争斗与善意」「第一章破碎」（章/卷后无空格、独立成行）应识别；
+            // 「第二章再议」短且无标点、但上一行是正文（不独立成行），不能当标题
+            fs.mkdirSync(path.join(dir, "连写"), { recursive: true });
+            fs.writeFileSync(
+              path.join(dir, "连写", "连写.md"),
+              [
+                "第一卷争斗与善意",
+                "",
+                "第一章破碎",
+                "",
+                "这是第一章的正文，足够长用来和标题行区分开。",
+                "",
+                "第二章收徒",
+                "紧跟标题的正文，没有空行也应当识别为第二章。",
+                "",
+                "他翻开旧稿",
+                "第二章再议",
+                "",
+                "## 第三章 正常",
+                "",
+                "第三章正常写法的正文，带标点。",
+              ].join("\n")
+            );
             const out = await mainWin.webContents.executeJavaScript(`(async () => {
               const get = async (p) => {
                 const r = await window.api("/api/book-chapters?path=" + encodeURIComponent(p));
@@ -827,6 +850,7 @@ if (!app.requestSingleInstanceLock()) {
                 编码GBK: await getRaw(${JSON.stringify(path.join(dir, "编码", "gbk.txt"))}),
                 编码UTF16: await getRaw(${JSON.stringify(path.join(dir, "编码", "u16.txt"))}),
                 嵌套正文: (await getRaw(${JSON.stringify(nested)}))["章"],
+                连写: await get(${JSON.stringify(path.join(dir, "连写", "连写.md"))}),
               });
             })()`);
             const got = JSON.parse(out);
@@ -840,6 +864,7 @@ if (!app.requestSingleInstanceLock()) {
             console.log(`[selftest] 编码GBK 章=${got["编码GBK"]["章"].join(" / ")} 提醒=${got["编码GBK"]["提醒"].join(" ")}`);
             console.log(`[selftest] 编码UTF16 章=${got["编码UTF16"]["章"].join(" / ")} 提醒=${got["编码UTF16"]["提醒"].join(" ")}`);
             console.log(`[selftest] 嵌套txt 正文=${got["嵌套正文"].join(" / ")}`);
+            console.log(`[selftest] 连写 卷=${got["连写"]["卷"].join(" ")} 章=${got["连写"]["章"].join(" / ")} 提醒=${got["连写"]["提醒"].join(" ")}`);
             const 期望章 = ["书根|第1章 楔子", "甲卷|第2章 甲一", "甲卷|第3章 甲二", "乙卷|第4章 乙一", "乙卷|第5章 尾声"];
             const ok =
               got.txt.single === true &&
@@ -863,7 +888,11 @@ if (!app.requestSingleInstanceLock()) {
               got["编码UTF16"]["章"][0].includes("这是 UTF-16 编码的正文。") &&
               got["编码UTF16"]["提醒"].length === 0 &&
               got["嵌套正文"].join(",") ===
-                "第1章 正文txt|第一章正文，来自 txt 文件。,第2章 章节txt|第二章正文，章节.txt 兜底名。,第3章 md优先|第三章正文，md 优先。";
+                "第1章 正文txt|第一章正文，来自 txt 文件。,第2章 章节txt|第二章正文，章节.txt 兜底名。,第3章 md优先|第三章正文，md 优先。" &&
+              got["连写"].single === true &&
+              got["连写"]["卷"].join(",") === "争斗与善意(3)" &&
+              got["连写"]["章"].join(",") === "争斗与善意|第1章 破碎,争斗与善意|第2章 收徒,争斗与善意|第3章 正常" &&
+              got["连写"]["提醒"].length === 0;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else if (process.env.TOMATO_SELFTEST === "update") {

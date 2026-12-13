@@ -3,7 +3,9 @@
  *
  * 分工：
  *   - 本地书稿解析（目录/卷/章节扫描、md/txt/docx 读取、md→HTML、docx 生成）
- *     全部在 ./shared/book.mjs，三个平台共用，不在各平台里重复实现。
+ *     全部在 ./shared/book.mjs，三个平台共用，不在各平台里重复实现；
+ *     「浏览目录 / 加载章节」的路由级逻辑也在 book.mjs（browseDir / bookChaptersPayload），
+ *     前端逻辑在 ./shared/bookbrowse.js（createBookBrowser，经 GET /shared/bookbrowse.js 挂载）。
  *   - 公共错误类型在 ./shared/errors.mjs（AppError），NDJSON 进度流在 ./shared/stream.mjs，
  *     .env 读写在 ./shared/env.mjs。
  *   - 起点 / 七猫是两个独立 app（qidian/、qimao/，各自 server.mjs + electron/ + builder.json），

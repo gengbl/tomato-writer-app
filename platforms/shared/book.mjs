@@ -6,13 +6,14 @@
  * 上传/下载前统一调用本模块的 listBookChapters / readVolumeMd / localVolumesOf。
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { AppError } from "./errors.mjs";
 
 const AUX_SUFFIXES = ["-大纲", "-场景", "-人物", "-人物关系", "-信息", "-摘要"];
 // 不是正文的文档：卷.md 这类配置文件 + 带辅助后缀的笔记（大纲/场景/人物…），平铺与浏览都要排除
-const AUX_DOC_NAMES = /^(卷|目录|简介|封面|书名)$/i;
+const AUX_DOC_NAMES = /^(卷|目录|简介|封面|书名|故事状态)$/i;
 const isAuxDoc = (name) => {
   const base = name.replace(/\.(md|txt|docx|doc)$/i, "");
   return AUX_DOC_NAMES.test(base) || AUX_SUFFIXES.some((s) => base.endsWith(s));
@@ -584,15 +585,24 @@ function textToDocx(blocks) {
 // 章节标题行（只有「整行就是标题」的短行才算，正文里出现的「第3章」字样不会误判）
 const DOC_HEAD_WORD_RE = /^(楔子|序章|序言|引子|前言|后记|尾声|终章|番外篇|番外)(?:[ 　.．、:：·\-—–]+[^。．,，;；!！?？\s]{0,20})?$/;
 const DOC_HEAD_MAX = 40;
+// 连写标题（「第一章破碎」「第一卷争斗与善意」——章/卷后直接接字、没有空格/分隔符）：
+// 只有标题短（≤16 字）、不含标点、且整行独立成行（上一行是文件头/空行/分隔线）才认，
+// 否则按正文句子处理（「第一章正文第一段。」「正文中间的第二章再议」都不能当标题）
+const DOC_HEAD_TIGHT_MAX = 16;
+const DOC_HEAD_TIGHT_PUNCT = /[。，、；：！？…—～,.;:!?（）()【】「」『』“”‘’]/;
 
-function docHeading(line) {
+function docHeading(line, standalone = false) {
   // md 写法（## 第1章 标题）先剥掉标记，纯文本行原样
   const t = String(line).trim().replace(/^#+\s*/, "").replace(/^[*\-–—]{1,3}\s+(?=\S)/, "").trim();
   if (!t || t.length > DOC_HEAD_MAX) return null;
   let m = t.match(/^第\s*([0-9零一二三四五六七八九十百两]+)\s*([章回节卷])([\s\S]*)$/);
   if (m) {
-    // 序号+章/卷后面必须是行尾或分隔符，否则是正文句子（「第一章正文第一段。」不算标题）
-    if (m[3] && !/^[ 　.．、:：·\-—–]/.test(m[3])) return null;
+    // 序号+章/卷后面必须是行尾或分隔符，否则是正文句子（「第一章正文第一段。」不算标题）。
+    // 例外是连写标题：短、无标点、独立成行三者缺一不可（见 DOC_HEAD_TIGHT_*）
+    if (m[3] && !/^[ 　.．、:：·\-—–]/.test(m[3])) {
+      const tail = m[3].trim();
+      if (!standalone || !tail || tail.length > DOC_HEAD_TIGHT_MAX || DOC_HEAD_TIGHT_PUNCT.test(tail)) return null;
+    }
     const n = cnToNum(m[1]);
     if (Number.isNaN(n)) return null;
     return { kind: m[2] === "卷" ? "vol" : "chap", num: n, title: m[3].trim() };
@@ -642,8 +652,12 @@ function listSingleDocChapters(file) {
     if (body) out.push({ num: cur.num, title: stripChapterPrefix(title), vol: cur.vol, file: `${label}#${out.length + 1}`, content: body });
     cur = null;
   };
-  for (const raw of lines) {
-    const h = docHeading(raw);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    // 连写标题的判定需要「独立成行」：上一行是文件头/空行/分隔线（---、***）才算；紧跟正文的不算
+    const prev = i > 0 ? lines[i - 1] : "";
+    const standalone = !prev.trim() || /^\s*[-*—_=]{3,}\s*$/.test(prev);
+    const h = docHeading(raw, standalone);
     if (h && h.kind === "vol") {
       flush();
       vol = declaredByOrder.get(h.num) ?? (h.title || `第${h.num}卷`);
@@ -698,12 +712,15 @@ function listBookChapters(bookDir) {
   } catch { /* 不存在 */ }
   if (st?.isFile()) return listSingleDocChapters(bookDir); // 直接给了一个文档 → 单文档模式
   if (!st?.isDirectory()) throw new AppError(-1, `书目录不存在：${bookDir}`);
-  // 无「第NN章-*」章节目录时自动尝试平铺结构
+  // 无「第NN章-*」章节目录时自动尝试平铺结构。
+  // 例外：「书根」布局（卷.md + 故事状态.md + 案头资料/ + 书稿/）——章节嵌套在 书稿/ 下，
+  // 顶层的 .md 是资料文件，不能因此走平铺兜底（否则资料文件会被当成章节抢先返回）
   let topEntries = [];
   try {
     topEntries = fs.readdirSync(bookDir, { withFileTypes: true });
   } catch { /* ignore */ }
-  if (!topEntries.some((e) => e.isDirectory() && CHAPTER_DIR_RE.test(e.name))) {
+  const hasManuscriptDir = topEntries.some((e) => e.isDirectory() && e.name === "书稿");
+  if (!topEntries.some((e) => e.isDirectory() && CHAPTER_DIR_RE.test(e.name)) && !hasManuscriptDir) {
     const flat = listFlatChapters(bookDir);
     if (flat.length) return flat;
   }
@@ -753,11 +770,17 @@ function listBookChapters(bookDir) {
           content,
         });
       } else if (!vol && ent.name !== "引言") {
-        scan(path.join(dir, ent.name), ent.name); // 卷实体目录（只下钻一层）
+        // 「书稿」是章节容器目录（书根布局），不是卷：下钻进去但卷归属不变
+        scan(path.join(dir, ent.name), ent.name === "书稿" ? null : ent.name); // 卷实体目录（只下钻一层）
       }
     }
   };
   scan(bookDir, null);
+  // 有 书稿/ 目录却没扫到章节（极端布局：书稿/ 是空的、章节实际平铺在书根）→ 回退平铺模式
+  if (!found.length && hasManuscriptDir) {
+    const flat = listFlatChapters(bookDir);
+    if (flat.length) return flat;
+  }
   // 顺序规则（用户定的）：书根章节 → 各卷按 卷.md 的「顺序」 → 卷内按章号
   // 无 卷.md 声明时不能直接 localeCompare("zh")——中文卷名是拼音序（二 er < 三 sān < 十 shí < 一 yī），
   // 「第一卷」会排到最后；先按卷名里解析出的卷号数字排，拼音只做最后兜底
@@ -792,6 +815,96 @@ function mdToHtml(md) {
     .join("\n");
 }
 
+// ---------- 目录浏览与章节加载的「路由级」共享逻辑（番茄 server.mjs 与 起点/七猫 appserver.mjs 共用） ----------
+// 只做本地文件的事，不碰平台 API；错误一律抛 AppError，由各自服务端的外层 catch 决定状态码与响应形态。
+
+/**
+ * 目录浏览：列子目录（标「像书目录」）与可点文档、Windows 盘符、上一级。
+ * raw 为空 → 从用户主目录开始；raw 是文档 → 列它所在目录（from_file=true，界面据此知道「留在文档目录」）。
+ * 返回 { path, parent, drives, isBook, from_file, dirs, files }（键序即响应序，三端一致）。
+ */
+function browseDir(raw) {
+  let p = path.resolve(raw || os.homedir());
+  let fromFile = false;
+  try {
+    if (fs.statSync(p).isFile()) {
+      p = path.dirname(p);
+      fromFile = true;
+    }
+  } catch { /* 不存在则下面报错 */ }
+  if (!fs.existsSync(p) || !fs.statSync(p).isDirectory())
+    throw new AppError(-1, `目录不存在：${p}`);
+  const isBookDir = (dir) => {
+    try {
+      const sub = fs.readdirSync(dir, { withFileTypes: true });
+      return (
+        sub.some((s) => s.isFile() && s.name === ".articlewriter-meta.json") ||
+        sub.some((s) => s.isDirectory() && CHAPTER_DIR_RE.test(s.name)) ||
+        sub.some((s) => s.isFile() && FLAT_FILE_RE.test(s.name)) // 平铺结构：直接放章节文件
+      );
+    } catch {
+      return false;
+    }
+  };
+  let dirs = [];
+  try {
+    dirs = fs
+      .readdirSync(p, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => ({ name: e.name, isBook: isBookDir(path.join(p, e.name)) }))
+      .sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  } catch { /* 无权限则空列表 */ }
+  // 可点的文档：单文档模式（整本一个文件）或平铺的章节文件；卷.md、大纲/设定这类辅助文件不算
+  let files = [];
+  try {
+    files = fs
+      .readdirSync(p, { withFileTypes: true })
+      .filter(
+        (e) =>
+          e.isFile() && !e.name.startsWith(".") && !isAuxDoc(e.name) && (NOVEL_FILE_RE.test(e.name) || DOC_LEGACY_RE.test(e.name))
+      )
+      .map((e) => ({ name: e.name, legacy: DOC_LEGACY_RE.test(e.name) }))
+      .sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  } catch { /* 无权限则空列表 */ }
+  // Windows：列出可用磁盘（C:\、D:\…），供界面一键切换盘符；到盘根时 parent 置空
+  const drives =
+    process.platform === "win32"
+      ? Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i) + ":\\").filter((d) => {
+          try {
+            return fs.existsSync(d);
+          } catch {
+            return false; // 光驱无盘/异常盘符不影响浏览
+          }
+        })
+      : [];
+  let parent = path.dirname(p);
+  if (parent === p) parent = null; // 已到盘根（C:\ 的 dirname 还是 C:\）
+  return { path: p, parent, drives, isBook: isBookDir(p), from_file: fromFile, dirs, files };
+}
+
+/**
+ * 本地章节加载 payload：嵌套/平铺/单文档自动分流（listBookChapters），
+ * 附本地卷清单、卷.md 位置与加载提醒（旧版 .doc、被忽略的开头等）。
+ * 路径为空的校验留在各路由（提示文案平台不同），这里只管加载与组装。
+ * 返回 { path, single_doc, chapters, volumes, volume_md, warnings }（键序即响应序，三端一致）。
+ */
+function bookChaptersPayload(p) {
+  const chapters = listBookChapters(p);
+  const md = readVolumeMd(p);
+  let singleDoc = false;
+  try {
+    singleDoc = fs.statSync(p).isFile();
+  } catch { /* 不存在时 listBookChapters 已经报过错 */ }
+  return {
+    path: p,
+    single_doc: singleDoc,
+    chapters,
+    volumes: localVolumesOf(p, chapters),
+    volume_md: md.file,
+    warnings: getWarnings(),
+  };
+}
+
 // 供平台适配层/路由使用的公开接口（warnLoad 只在本模块内部使用）
 export {
   isAuxDoc,
@@ -819,4 +932,6 @@ export {
   textToDocx,
   mdToHtml,
   getWarnings,
+  browseDir,
+  bookChaptersPayload,
 };
