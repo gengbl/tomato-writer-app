@@ -9,6 +9,10 @@ import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, webContents } from "electron";
 import { QIMAO } from "../../platforms/qimao.mjs";
 
+// Win10 集显/老驱动下 Chromium 合成器可能画不出页面 → 整窗纯白（页面其实没渲染）。
+// 本工具界面不需要 GPU，强制软件渲染修掉这类白屏（必须在 app ready 前调用）。
+app.disableHardwareAcceleration();
+
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 app.setName("qimao-writer-app"); // 开发模式也用自己的 userData（与番茄/起点的锁/数据隔开）
 
@@ -138,6 +142,17 @@ if (!app.requestSingleInstanceLock()) {
       return { action: "deny" };
     });
     mainWin.loadURL(`http://127.0.0.1:${port}`);
+
+    // 诊断：页面加载失败 / 渲染进程崩溃时写到程序旁的 electron-debug.log（不再无声白屏，便于远程排查）
+    const diagLog = (msg) => {
+      try {
+        fs.appendFileSync(path.join(DATA_DIR, "electron-debug.log"), `[${new Date().toISOString()}] ${msg}\n`);
+      } catch { /* 日志写不了就算了 */ }
+    };
+    mainWin.webContents.on("did-fail-load", (_e, code, desc, url, isMainFrame) => {
+      if (isMainFrame) diagLog(`页面加载失败: code=${code} desc=${desc} url=${url}`);
+    });
+    mainWin.webContents.on("render-process-gone", (_e, d) => diagLog(`渲染进程退出: reason=${d.reason} exitCode=${d.exitCode}`));
 
     // 自检时把渲染进程的控制台/崩溃转发到主进程日志（排查前端脚本错误）
     if (process.env.QIMAO_SELFTEST) {

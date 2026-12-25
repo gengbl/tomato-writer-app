@@ -3,7 +3,8 @@
   "productName": "qimao-writer-app",
   "executableName": "qimao-writer-app",
   "directories": {
-    "output": "dist-app"
+    "output": "dist-app",
+    "buildResources": "qimao/build"
   },
   "extraMetadata": {
     "main": "qimao/electron/main.mjs"
@@ -11,6 +12,7 @@
   "files": [
     "qimao/**",
     "!qimao/data/**",
+    "!qimao/build/**",
     "platforms/**",
     "package.json"
   ],

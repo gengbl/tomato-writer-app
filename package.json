@@ -1,6 +1,6 @@
 {
   "name": "tomato-writer-web",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
@@ -54,6 +54,7 @@
       "index.html",
       "electron/**",
       "platforms/**",
+      "build/icon.png",
       "package.json"
     ],
     "asar": true,

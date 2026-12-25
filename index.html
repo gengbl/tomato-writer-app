@@ -188,6 +188,23 @@
     <div><label>内容检测方法</label><select id="pub-check"><option value="base" selected>仅基础检测（不限次数）</option><option value="full">全面检测（每章限 2 次，有风险将中止）</option></select></div>
     <div><label title="相邻两章之间等待这么久再提交，防止提交太密被番茄限流；填 0 表示不间隔">上传间隔（秒）</label><input id="pub-gap" type="number" min="0" max="300" step="0.5" value="1" style="width:110px"></div>
   </div>
+  <!-- 定时发布：独立分组（左边强调色竖线 + 边框），与上面的普通发布设置明显区分；带实时预览 -->
+  <div style="margin-top:12px;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:8px;padding:2px 12px 10px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0 2px">
+      <b style="font-size:13px">⏱ 定时发布（分批）</b>
+      <span class="kv" id="pub-batch-preview">未开启：全部章节一次发完</span>
+    </div>
+    <div class="row">
+      <div><label title="定时发布：开始时刻（当天到点才开始发第一章；今天已过该时刻则立即开始）；留空 = 不等待，点了就开始">开始时间</label><input id="pub-start-at" type="time" style="width:110px"></div>
+      <div><label title="定时发布：每批发这么多章，发完一批等「批间隔」再发下一批；填 0 表示不分批（一次发完，同以前）">每批章数</label><input id="pub-batch" type="number" min="0" max="500" step="1" value="0" style="width:110px"></div>
+      <div><label title="定时发布：批间隔（秒）——从上一批第一章的提交时刻起算到下一批开始（3600 = 1 小时）；上一批超时则立即接上；仅「每批章数」大于 0 时生效">批间隔（秒）</label><input id="pub-batch-gap" type="number" min="0" max="604800" step="60" value="3600" style="width:110px"></div>
+      <div style="flex:0 0 auto;align-self:flex-end;display:flex;align-items:center;gap:10px">
+        <button id="btn-pub-go" title="按上面的定时发布配置立即开始：从第一个「番茄端还没有对应章节」的本地章发到结尾；已有任务在跑时按新配置重新开始（当前正在提交的那一章不受影响）">▶ 确定</button>
+        <button id="btn-pub-stop" style="display:none;background:#8a3b2f;border-color:#8a3b2f;color:#fff" title="停止定时任务：已经提交的那一章会提交完，后面的章节不再提交（批间等待也会立即结束）；之后可点「▶ 确定」或「⏭ 继续上传全书」接着发">⏹ 停止定时任务</button>
+        <span class="kv" id="pub-status"></span>
+      </div>
+    </div>
+  </div>
   <div class="kv" id="pub-summary">已勾选 0 章</div>
   <div class="kv" id="pub-volumes">本地卷：未加载</div>
   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px">
@@ -223,7 +240,7 @@
   <div style="margin-top:18px;border-top:1px solid var(--border);padding-top:14px">
     <label>章节总表（本地书目录 × 番茄端已上传，按章节号对齐；选中目标书籍后自动加载远端章节，发布/删除成功后自动刷新）</label>
     <table id="tbl-merged" style="display:none">
-      <thead><tr><th style="width:34px">选</th><th style="width:50px">#</th><th style="width:120px">卷</th><th>标题</th><th style="width:170px">状态</th><th style="width:60px">字数</th><th style="width:180px">操作</th></tr></thead>
+      <thead><tr><th style="width:34px">选</th><th style="width:50px">#</th><th style="width:120px">卷</th><th>标题</th><th style="width:170px">状态</th><th style="width:84px" title="定时任务期间显示：这一章预计提交的时刻">计划</th><th style="width:60px">字数</th><th style="width:180px">操作</th></tr></thead>
       <tbody></tbody>
     </table>
     <div class="row" id="merged-actions-row" style="display:none;margin-top:8px;gap:8px;flex-wrap:wrap">
@@ -529,7 +546,7 @@ $("btn-login-cancel").onclick = async () => {
 
 // ② 书籍列表（同时同步第 4 步「目标书籍」单选列表）
 let novels = [];
-// —— 界面选项记忆（web-state.json）：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔，下次启动自动回填 ——
+// —— 界面选项记忆（web-state.json）：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔/定时发布配置，下次启动自动回填 ——
 // var + 顶层函数：控制台自检可在页面里直接驱动（uiPrefs/loadUiPrefs 挂 window）
 var uiPrefs = {};
 function applyUiPrefs() {
@@ -538,6 +555,10 @@ function applyUiPrefs() {
   if (uiPrefs.dl_mode) $("dl-mode").value = uiPrefs.dl_mode;
   if (uiPrefs.dl_format) $("dl-format").value = uiPrefs.dl_format;
   if (uiPrefs.pub_gap !== undefined && uiPrefs.pub_gap !== "") $("pub-gap").value = uiPrefs.pub_gap; // 上传间隔（秒）回填
+  if (uiPrefs.pub_batch !== undefined && uiPrefs.pub_batch !== "") $("pub-batch").value = uiPrefs.pub_batch; // 定时发布：每批章数回填
+  if (uiPrefs.pub_batch_gap !== undefined && uiPrefs.pub_batch_gap !== "") $("pub-batch-gap").value = uiPrefs.pub_batch_gap; // 定时发布：批间隔（秒）回填
+  if (uiPrefs.pub_start_at !== undefined && uiPrefs.pub_start_at !== "") $("pub-start-at").value = uiPrefs.pub_start_at; // 定时发布：开始时间（HH:MM）回填
+  updateBatchPreview(); // 回填后刷新分批预览
 }
 // 上传间隔：界面上是秒（可为 0.5 这种），非法输入回落到默认 1 秒；上限 300 秒防止误填巨大值
 function gapValue() {
@@ -545,6 +566,37 @@ function gapValue() {
   if (!Number.isFinite(n) || $("pub-gap").value === "") return 1;
   return Math.min(300, Math.max(0, n));
 }
+// 定时发布：每批章数（0/空 = 不分批，一次发完）；批间隔（秒，默认 3600 = 1 小时，上限 7 天）——与服务端 /api/publish 的同名钳制一致
+function batchValue() {
+  const n = Math.round(Number($("pub-batch").value));
+  if (!Number.isFinite(n) || $("pub-batch").value === "") return 0;
+  return Math.min(500, Math.max(0, n));
+}
+function batchGapValue() {
+  const n = Number($("pub-batch-gap").value);
+  if (!Number.isFinite(n) || $("pub-batch-gap").value === "") return 3600;
+  return Math.min(604800, Math.max(0, n));
+}
+// 定时发布：开始时间「HH:MM」（空/非法 = 不填，点了就开始）；今天已过该时刻 → 服务端立即开始（不顺延明天）
+function startAtValue() {
+  const v = $("pub-start-at").value;
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : "";
+}
+// 分组标题旁的实时预览：秒数换算成人类可读（整小时/整分钟优先），随输入即时更新
+function fmtGapSec(sec) {
+  if (sec >= 3600 && sec % 3600 === 0) return `${sec / 3600} 小时`;
+  if (sec >= 60 && sec % 60 === 0) return `${sec / 60} 分钟`;
+  return `${sec} 秒`;
+}
+function updateBatchPreview() {
+  const el = $("pub-batch-preview");
+  if (!el) return;
+  const n = batchValue();
+  const sa = startAtValue();
+  const batchPart = n ? `每 ${n} 章一批，批间隔 ${fmtGapSec(batchGapValue())}（自每批首章提交时刻起算）` : "全部章节一次发完";
+  el.textContent = sa ? `${sa} 开始（今天已过则立即开始），${batchPart}` : n ? batchPart : "未开启：全部章节一次发完";
+}
+for (const id of ["pub-start-at", "pub-batch", "pub-batch-gap"]) $(id).addEventListener("input", updateBatchPreview);
 function saveUiPref(k, v) {
   uiPrefs[k] = v; // 本会话内即时生效（如下次下载的默认目录）
   api("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [k]: v }) }).catch(() => {});
@@ -556,7 +608,7 @@ async function loadUiPrefs() {
   } catch { /* 拿不到就用默认值 */ }
   applyUiPrefs();
 }
-for (const [id, key] of [["pub-ai", "use_ai"], ["pub-check", "check_type"], ["dl-mode", "dl_mode"], ["dl-format", "dl_format"], ["pub-book", "pub_book"], ["pub-gap", "pub_gap"]])
+for (const [id, key] of [["pub-ai", "use_ai"], ["pub-check", "check_type"], ["dl-mode", "dl_mode"], ["dl-format", "dl_format"], ["pub-book", "pub_book"], ["pub-gap", "pub_gap"], ["pub-batch", "pub_batch"], ["pub-batch-gap", "pub_batch_gap"], ["pub-start-at", "pub_start_at"]])
   $(id).addEventListener("change", () => saveUiPref(key, $(id).value));
 
 async function loadNovels(showTable = true) {
@@ -827,14 +879,114 @@ function saveBookDir(dir) {
 // itemRows：与 items 同序的章节总表行，用来边上传边更新「状态」列并把当前页跟到正在上传的章节
 // skipCount：resume 模式跳过的开头章数，仅用于确认框/日志措辞
 let publishing = false;
-let pubAbort = null; // 本次上传的 AbortController：点「⏹ 停止上传」时中断请求，后端发现断开就不再提交后续章节
-async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
+let pubAbort = null; // 本次上传的 AbortController：点「⏹ 停止上传」/「▶ 确定」重设时中断请求，后端发现断开就不再提交后续章节
+let pubFinish = null; // 本次上传的收尾 Promise：「▶ 确定」重设时新任务等旧任务收尾完再开跑（见 btn-pub-go）
+let pubResetPending = false; // 「▶ 确定」重设：中断旧任务时置位，旧任务收尾据此显示「重设中」而非「已停止」（见 btn-pub-go / doPublish 收尾）
+// 定时任务运行状态（定时发布分组里的 #pub-status）：由发布事件流驱动，逐章刷新「已提交 N/M」；等待/批进度文字由 log 事件更新
+function setPubStatus(text, cls) {
+  const el = $("pub-status");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "kv" + (cls ? " " + cls : "");
+}
+// 定时发布：每章的上传时间显示（HH:MM:SS 本地时间）。服务端在每章结果事件里带 at（毫秒），缺了回落本机时钟
+function fmtHms(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+// 计划提交时刻显示（章节总表「计划」列）：当天 → HH:MM:SS；次日 → 「次日 HH:MM」；更晚 → 「M-D HH:MM」
+// （与服务端 fmtClockAt 同一套跨天规则，只是计划时刻精确到秒）
+function fmtPlanned(ms) {
+  const d = new Date(ms);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const startOfDay = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((startOfDay(d) - startOfDay(new Date())) / 86400000);
+  if (days <= 0) return fmtHms(ms);
+  if (days === 1) return `次日 ${hm}`;
+  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${hm}`;
+}
+// 每章的计划提交时刻（毫秒数组，与 items 同序）：按服务端 /api/publish 的排程规则在前端模拟——
+// startAt 今天未到点 → 从该时刻起算，已过/未配 → 立即；每章之间 gapSec；分批时批间隔从上一批首章起算，
+// 下一批开始 = max(上一批首章时刻 + 批间隔, 上一批末章之后)（章提交耗时按 0 估，是预计值不是精确值）。
+function planTimes(items, startAt, gapSec, batchSize, batchGapSec) {
+  const n = items.length;
+  let t = Date.now();
+  if (startAt) {
+    const [hh, mm] = startAt.split(":").map(Number);
+    const d = new Date();
+    d.setHours(hh, mm, 0, 0);
+    if (d.getTime() > t) t = d.getTime();
+  }
+  const gapMs = Math.round(gapSec * 1000);
+  const batchGapMs = Math.round(batchGapSec * 1000);
+  let batchStart = 0;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (batchSize > 0 && i % batchSize === 0) batchStart = t;
+    out.push(t);
+    if (i < n - 1) {
+      t += gapMs;
+      if (batchSize > 0 && (i + 1) % batchSize === 0) {
+        const nextStart = batchStart + batchGapMs;
+        if (t < nextStart) t = nextStart;
+        batchStart = t;
+      }
+    }
+  }
+  return out;
+}
+// 定时任务工作状态记忆（web-state.json 的 pub_task，2026-12 加）：定时任务开跑时记现场（配置 + 进度），
+// 进度节流落盘（3 秒一存）、收尾写最终状态；下次启动 restorePubTask() 据此恢复显示（用户要求「恢复现场」）。
+// 走 saveUiPref("pub_task", …) 复用 prefs 通道（服务端白名单含 pub_task）。
+var pubTaskRec = null; // 当前定时任务记录（null = 非定时发布或无任务）
+var pubTaskSavedAt = 0; // 上次 savePubTask 落盘时刻（节流用）
+function savePubTask(force) {
+  if (!pubTaskRec) return;
+  const now = Date.now();
+  if (!force && now - pubTaskSavedAt < 3000) return;
+  pubTaskSavedAt = now;
+  saveUiPref("pub_task", JSON.stringify(pubTaskRec));
+}
+// 「任务运行中」信号给主进程（Electron）：定时任务在跑时关窗口会问「关闭还是最小化到托盘」（见 main.mjs）。
+// 控制台版（浏览器）没有桥，静默跳过。
+function notifyTaskRunning(on) {
+  try { if (typeof window.taskRunning === "function") window.taskRunning(Boolean(on)); } catch { /* 桥未就绪 */ }
+}
+// 下次启动恢复现场：读上次的任务记录，配置项只回填空的（用户后来改过的话 prefs 是新的，不覆盖），
+// 并把任务状态显示回 #pub-status。state "running" = 上次是带着在跑的任务退出的（后端任务已不在，只剩记录）→ 提示可用「▶ 确定」接着发。
+function restorePubTask() {
+  let rec = null;
+  try { rec = JSON.parse(String(uiPrefs.pub_task || "")); } catch { /* 记录损坏，忽略 */ }
+  if (!rec || typeof rec !== "object" || !Number(rec.total)) return;
+  if (rec.startAt && $("pub-start-at") && !$("pub-start-at").value) { $("pub-start-at").value = rec.startAt; saveUiPref("pub_start_at", rec.startAt); }
+  if (Number(rec.batchSize) && $("pub-batch") && !$("pub-batch").value) { $("pub-batch").value = String(rec.batchSize); saveUiPref("pub_batch", String(rec.batchSize)); }
+  if (Number(rec.batchGapSec) && $("pub-batch-gap") && !$("pub-batch-gap").value) { $("pub-batch-gap").value = String(rec.batchGapSec); saveUiPref("pub_batch_gap", String(rec.batchGapSec)); }
+  const done = Number(rec.done) || 0, ok = Number(rec.ok) || 0, fail = Number(rec.fail) || 0, total = Number(rec.total);
+  if (rec.state === "running") setPubStatus(`⏸ 上次定时任务中断（已提交 ${done}/${total}，成功 ${ok} / 失败 ${fail}）· 点「▶ 确定」按当前配置接着发`, "warn");
+  else if (rec.state === "stopped") setPubStatus(`⏹ 上次任务已停止（成功 ${ok} / ${total}）`, "err");
+  else if (rec.state === "failed") setPubStatus(`⚠️ 上次任务有失败（成功 ${ok} / ${total}，失败 ${fail}）· 点「▶ 确定」重试剩余章节`, "err");
+  else setPubStatus(`✅ 上次任务已完成（成功 ${ok} / ${total}${fail ? `，失败 ${fail}` : ""}）`, fail ? "err" : "ok");
+  updateBatchPreview(); // 配置可能刚被回填，预览跟着刷
+}
+async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0, opts = {}) {
+  const resetting = Boolean(opts.resetting); // 「▶ 确定」重设的新任务：连接阶段沿用「重设中」文案（旧任务的「重设中」收尾由 pubResetPending 负责）
+  if (resetting) pubResetPending = false; // 旧任务若在中断前就自己跑完了，遗留的置位不该影响新任务的状态收尾
   const useAi = $("pub-ai").value;
   const checkType = $("pub-check").value;
   const aiText = useAi === "1" ? "是（使用了AI工具）" : "否（未使用AI）";
   const chkText = checkType === "full" ? "全面检测（有风险将中止发布）" : "仅基础检测";
   const gapSec = gapValue(); // 相邻两章之间的等待秒数（界面可配，默认 1 秒，记忆在 web-state.json）
   const gapText = items.length > 1 ? `\n上传间隔：每章之间 ${gapSec} 秒` : "";
+  const batchSize = batchValue(); // 定时发布：每批章数（0 = 不分批，一次发完）
+  const batchGapSec = batchGapValue(); // 定时发布：批间隔（秒，从上一批第一章的提交时刻起算）
+  const startAt = startAtValue(); // 定时发布：开始时间「HH:MM」（空 = 不等待，点了就开始；今天已过该时刻也立即开始）
+  const startText = startAt ? `\n开始时间：${startAt}（到点才开始，今天已过则立即开始）` : "";
+  const batchText = batchSize > 0 && items.length > batchSize
+    ? `\n定时发布：每批 ${batchSize} 章、批间隔 ${batchGapSec} 秒（自每批首章提交起算），共 ${Math.ceil(items.length / batchSize)} 批`
+    : batchSize > 0
+      ? `\n定时发布：每批 ${batchSize} 章（共 ${Math.ceil(items.length / batchSize)} 批，不足一批不等间隔）`
+      : "";
   const nUpd = items.filter((x) => x.item_id).length;
   const nNew = items.length - nUpd;
   const split = nUpd && nNew ? `（${nUpd} 章更新已有 / ${nNew} 章全新上传）` : nUpd ? `（均为更新已有章节）` : "";
@@ -858,16 +1010,38 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
         : `确认向《${pubName}》发布所选 ${items.length} 章${split}？`;
   const shown = items.slice(0, 15).map((x) => "· " + x.title).join("\n");
   const more = items.length > 15 ? `\n… 等共 ${items.length} 章` : "";
-  if (!confirm(`${head}\n是否使用AI申报：${aiText}\n内容检测方法：${chkText}${gapText}${volText}\n${shown}${more}`)) return;
+  if (!confirm(`${head}\n是否使用AI申报：${aiText}\n内容检测方法：${chkText}${gapText}${startText}${batchText}${volText}\n${shown}${more}`)) return;
   publishing = true;
   $("btn-publish").disabled = true;
   $("btn-publish-all").disabled = true;
   $("btn-publish-resume").disabled = true;
   // 停止按钮只在上传进行中显示（两处：发布按钮行 + 章节总表操作行）；curRow 记下正在提交的那一行（中断时结果未知，标一下让刷新去纠正）
   pubAbort = new AbortController();
+  let finishResolve = null;
+  pubFinish = new Promise((r) => (finishResolve = r));
   let userStopped = false;
   let curRow = null;
   setStopBtns(true);
+  // 定时任务状态：连上后端（start 事件）即认为任务已排上；log 事件里的等待/批进度文字原样透传。
+  // 重设的新任务连接阶段沿用「重设中」文案（接住旧任务收尾的那条，不闪回「连接番茄」），start 事件后切「运行中」
+  if (startAt || batchSize > 0) {
+    setPubStatus(resetting ? "🔄 正在按新配置重新开始…" : "⏳ 正在连接番茄…", "warn");
+    // 「⏹ 停止定时任务」只在定时任务（配了开始时间/分批）进行中显示；普通发布不显示
+    $("btn-pub-stop").style.display = "";
+    $("btn-pub-stop").disabled = false;
+    $("btn-pub-stop").textContent = "⏹ 停止定时任务";
+    // 定时任务工作状态记忆（web-state.json 的 pub_task）：记下现场，下次启动恢复显示（见 restorePubTask）；
+    // 重设的新任务直接覆盖旧记录。非定时发布不建记录（pubTaskRec 置空，免得被下面的进度更新误写）
+    pubTaskRec = { bookId, bookName: pubName, mode, total: items.length, startAt, batchSize, batchGapSec, gapSec, startedAt: Date.now(), done: 0, ok: 0, fail: 0, state: "running" };
+    savePubTask(true);
+    notifyTaskRunning(true);
+    // 「计划」列：按服务端排程规则（startAt 等待 / 章间隔 / 批间隔自每批首章起算）算出每章的计划提交时刻，
+    // 一次性写进章节总表——用户开跑前就能看到每章预计什么时候提交（章提交耗时按 0 估，是预计值）
+    const plans = planTimes(items, startAt, gapSec, batchSize, batchGapSec);
+    itemRows.forEach((row, i) => { if (row) setPlanCell(row, plans[i]); });
+  } else {
+    pubTaskRec = null;
+  }
   const chk = (x) => {
     const parts = [];
     const b = x.checks?.base, f = x.checks?.full;
@@ -877,13 +1051,13 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
   };
   const total = items.length;
   openUplog();
-  uplog(`▶ ${mode === "all" ? "全书上传" : mode === "resume" ? `继续上传全书（跳过已上传的 ${skipCount} 章）` : mode === "one" ? "单章上传" : "上传所选"}共 ${total} 章 · ${new Date().toLocaleTimeString()} · AI申报：${aiText} · ${chkText}${total > 1 ? ` · 间隔 ${gapSec} 秒/章` : ""}`, "warn");
+  uplog(`▶ ${mode === "all" ? "全书上传" : mode === "resume" ? `继续上传全书（跳过已上传的 ${skipCount} 章）` : mode === "one" ? "单章上传" : "上传所选"}共 ${total} 章 · ${new Date().toLocaleTimeString()} · AI申报：${aiText} · ${chkText}${total > 1 ? ` · 间隔 ${gapSec} 秒/章` : ""}${batchSize > 0 ? ` · 定时发布：每批 ${batchSize} 章、批间隔 ${batchGapSec} 秒` : ""}`, "warn");
   msg($("msg-publish"), `发布中 0/${total}（逐章提交，状态列与下方上传日志实时更新）…`, "warn");
   let okCount = 0;
   let failCount = 0;
   const onEvent = (ev) => {
-    if (ev.type === "log") { uplog(`ℹ️ ${ev.text}`); return; }
-    if (ev.type === "start") { uplog(`已连上番茄，开始逐章上传（番茄按提交顺序追加章节）`); return; }
+    if (ev.type === "log") { uplog(`ℹ️ ${ev.text}`); if (startAt || batchSize > 0) setPubStatus(ev.text.replace(/^[⏱▶ℹ️] ?/, ""), "warn"); return; }
+    if (ev.type === "start") { uplog(`已连上番茄，开始逐章上传（番茄按提交顺序追加章节）`); if (startAt || batchSize > 0) setPubStatus(startAt ? `⏳ 定时任务运行中（${startAt} 开始）· 已提交 0/${total}` : `⏳ 定时任务运行中 · 已提交 0/${total}`, "warn"); return; }
     if (ev.type === "done") { if (ev.stopped) userStopped = true; return; } // 后端告知：这次是被停止的
     if (ev.type !== "chap") return;
     const row = itemRows[ev.i];
@@ -895,17 +1069,22 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
         followRowPage(row); // 当前页跟到正在上传的章节
       }
       uplog(`… ${tag} ${ev.title}：提交中`);
+      if (startAt || batchSize > 0) setPubStatus(`⏳ 定时任务运行中 · 正在提交 ${ev.i + 1}/${total}（${ev.title}）`, "warn");
       return;
     }
     curRow = null; // 这一章已出结果
     if (ev.ok) okCount++;
     else failCount++;
-    uplog(`${ev.ok ? "✅" : "❌"} ${tag} ${ev.title}（${ev.updated ? "已更新" : ev.ok ? "新发布" : "失败"}${ev.volume ? ` · 卷「${ev.volume}」` : ""}${ev.itemId ? `，item_id=${ev.itemId}` : ""}）${ev.ok ? "" : `：${ev.error}`}${chk(ev)}`, ev.ok ? "ok" : "err");
-    if (row) setRowState(row, ev.ok ? "ok" : "err", ev.ok ? `✅ ${ev.updated ? "已更新" : "已上传"}` : "❌ 失败");
+    if (pubTaskRec) { pubTaskRec.done = okCount + failCount; pubTaskRec.ok = okCount; pubTaskRec.fail = failCount; savePubTask(false); } // 定时任务进度节流落盘（3 秒一存）
+    // 定时发布（配了开始时间或分批）：每章的状态与日志行都带上上传时间（HH:MM:SS）；服务端结果事件带 at（毫秒），缺了回落本机时钟
+    const atText = startAt || batchSize > 0 ? " " + fmtHms(typeof ev.at === "number" ? ev.at : Date.now()) : "";
+    uplog(`${ev.ok ? "✅" : "❌"} ${tag} ${ev.title}（${ev.updated ? "已更新" : ev.ok ? "新发布" : "失败"}${ev.volume ? ` · 卷「${ev.volume}」` : ""}${ev.itemId ? `，item_id=${ev.itemId}` : ""}）${ev.ok ? "" : `：${ev.error}`}${chk(ev)}${atText}`, ev.ok ? "ok" : "err");
+    if (row) setRowState(row, ev.ok ? "ok" : "err", (ev.ok ? `✅ ${ev.updated ? "已更新" : "已上传"}` : "❌ 失败") + atText);
+    if (startAt || batchSize > 0) setPubStatus(`⏳ 定时任务运行中 · 已提交 ${okCount + failCount}/${total}（成功 ${okCount} / 失败 ${failCount}）`, failCount ? "err" : "warn");
     msg($("msg-publish"), `发布中 ${okCount + failCount}/${total}（成功 ${okCount} / 失败 ${failCount}）…`, failCount ? "err" : "warn");
   };
   try {
-    await apiStream("/api/publish", { book_id: bookId, items, use_ai: Number(useAi), check_type: checkType, gap_sec: gapSec }, onEvent, { signal: pubAbort.signal });
+    await apiStream("/api/publish", { book_id: bookId, items, use_ai: Number(useAi), check_type: checkType, gap_sec: gapSec, batch_size: batchSize, batch_gap_sec: batchGapSec, start_at: startAt }, onEvent, { signal: pubAbort.signal });
   } catch (e) {
     if (e && e.name === "AbortError") {
       userStopped = true;
@@ -914,6 +1093,23 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
       failCount++;
       uplog(`❌ 中断：${e.message}`, "err");
     }
+  }
+  // 定时任务状态收尾：被「▶ 确定」重设中断的旧任务 → 「重设中」（不是「已停止」，新任务马上接手）；
+  // 被停止 → 「已停止」；正常结束（含重设的新任务自己）→ 保留最后进度文案（下一条发布事件会覆盖）
+  const wasReset = pubResetPending;
+  pubResetPending = false;
+  if (startAt || batchSize > 0) {
+    if (wasReset) setPubStatus("🔄 正在按新配置重新开始…", "warn");
+    else if (userStopped) setPubStatus("⏹ 已停止（成功 " + okCount + " / " + total + "）", "err");
+    // 定时任务记录收尾：最终进度 + 状态落盘（下次启动 restorePubTask 据此恢复显示）；重设时旧记录马上会被新任务覆盖
+    if (pubTaskRec) {
+      pubTaskRec.state = userStopped ? "stopped" : failCount ? "failed" : "done";
+      pubTaskRec.done = okCount + failCount;
+      pubTaskRec.ok = okCount;
+      pubTaskRec.fail = failCount;
+      savePubTask(true);
+    }
+    notifyTaskRunning(false); // 主进程：任务不再运行（关窗提示/托盘随之下线）
   }
   if (curRow) setRowState(curRow, "warn", "⏸ 已中断"); // 被停下时正在提交的那一章：结果未知，等下面刷新番茄端列表来纠正
   const notSent = total - okCount - failCount;
@@ -935,9 +1131,11 @@ async function doPublish(bookId, items, mode, itemRows = [], skipCount = 0) {
   publishing = false;
   pubAbort = null;
   setStopBtns(false);
+  $("btn-pub-stop").style.display = "none"; // 「⏹ 停止定时任务」只在定时任务进行中显示
   $("btn-publish").disabled = false;
   $("btn-publish-all").disabled = false;
   $("btn-publish-resume").disabled = false;
+  if (finishResolve) finishResolve(); // 收尾完成：等它的「▶ 确定」重设可以开新任务了
 }
 // 点「⏹ 停止上传」：中断请求让后端停手。已经发出去的那一次番茄提交收不回来，所以只保证「后续章节不再提交」。
 // 两个停止按钮（发布按钮行 btn-publish-stop + 章节总表操作行 btn-publish-stop2）共用这套逻辑
@@ -957,11 +1155,17 @@ function stopPublish() {
     b.disabled = true;
     b.textContent = "⏳ 正在停止…";
   }
+  const pb = $("btn-pub-stop"); // 「⏹ 停止定时任务」不在 STOP_BTN_IDS 里（文字不同），单独处理
+  if (pb && pb.style.display !== "none" && !pb.disabled) {
+    pb.disabled = true;
+    pb.textContent = "⏳ 正在停止…";
+  }
   msg($("msg-publish"), "⏹ 正在停止：不再提交后续章节…", "warn");
   uplog("⏹ 收到停止请求：等当前这一章收尾后不再继续", "warn");
   pubAbort.abort();
 }
 for (const id of STOP_BTN_IDS) $(id).onclick = stopPublish;
+$("btn-pub-stop").onclick = stopPublish;
 $("btn-publish").onclick = async () => {
   const bookId = $("pub-book").value;
   if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
@@ -991,17 +1195,50 @@ $("btn-publish-all").onclick = async () => {
 };
 // 继续上传全书：先刷新番茄端章节，按发布顺序找到第一个「番茄端还没有对应章节」的本地章，从它发到结尾。
 // 已上传（能匹配上）的章节自动跳过；上传中途失败（遇错即停）后接着传就用这个，不用整本书重发。
-$("btn-publish-resume").onclick = async () => {
-  const bookId = $("pub-book").value;
-  if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
-  if (!chapters.length) { msg($("msg-publish"), "❌ 请先在第 4 步加载书目录章节", "err"); return; }
+// 「▶ 确定」（定时发布）复用同一套查找逻辑，见下方 btn-pub-go。
+async function resumePublishItems(bookId) {
   msg($("msg-publish"), "先刷新番茄端章节，找出还没上传的起点…", "warn");
   await loadRemoteChapters(bookId, { keepPage: true, keepSel: true });
   const rowByLocalIdx = new Map(mergedRows.filter((r) => r.local).map((r) => [r.localIdx, r]));
   const start = chapters.findIndex((c, i) => { const r = rowByLocalIdx.get(i); return !(r && r.remote); });
-  if (start === -1) { msg($("msg-publish"), "全部章节在番茄端都已上传（要对齐内容可用「全书上传」逐章更新）", "ok"); return; }
+  if (start === -1) return { start: -1, items: [], itemRows: [] };
   const { items, itemRows } = buildAllItems();
-  await doPublish(bookId, items.slice(start), "resume", itemRows.slice(start), start);
+  return { start, items: items.slice(start), itemRows: itemRows.slice(start) };
+}
+$("btn-publish-resume").onclick = async () => {
+  const bookId = $("pub-book").value;
+  if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
+  if (!chapters.length) { msg($("msg-publish"), "❌ 请先在第 4 步加载书目录章节", "err"); return; }
+  const { start, items, itemRows } = await resumePublishItems(bookId);
+  if (start === -1) { msg($("msg-publish"), "全部章节在番茄端都已上传（要对齐内容可用「全书上传」逐章更新）", "ok"); return; }
+  await doPublish(bookId, items, "resume", itemRows, start);
+};
+// ▶ 确定（定时发布分组）：按分组里的定时配置立即开始——发布范围 = 从第一个未上传的本地章发到结尾（同「继续上传全书」）。
+// 已有定时任务在跑（publishing 且配了开始时间/分批）→ 中断旧任务、按新配置重新开始（旧任务当前正在提交的那一章不受影响，
+// 刷新番茄端列表后自然对上）；确认框里会写明。
+$("btn-pub-go").onclick = async () => {
+  const bookId = $("pub-book").value;
+  if (!bookId) { msg($("msg-publish"), "❌ 请先选择目标书籍（列表为空可点「刷新书籍列表」或先在第 3 步建书）", "err"); return; }
+  if (!chapters.length) { msg($("msg-publish"), "❌ 请先在第 4 步加载书目录章节", "err"); return; }
+  const wasRunning = publishing; // 先记：中断旧任务后 publishing 会被旧任务的收尾清掉
+  const oldFinish = wasRunning ? pubFinish : null; // 旧任务的收尾 Promise：新任务等它复位按钮/状态后再开跑
+  const go = async () => {
+    const { start, items, itemRows } = await resumePublishItems(bookId);
+    if (start === -1) { msg($("msg-publish"), "全部章节在番茄端都已上传（要对齐内容可用「全书上传」逐章更新）", "ok"); return; }
+    if (wasRunning && pubAbort) { pubResetPending = true; pubAbort.abort(); } // 中断旧任务的流（正在提交的那一章不受影响）；置位让旧任务收尾显示「重设中」而非「已停止」
+    if (oldFinish) await oldFinish; // 等旧任务收尾完，避免两个循环交错写按钮/状态/日志
+    await doPublish(bookId, items, "resume", itemRows, start, { resetting: wasRunning });
+  };
+  if (wasRunning) {
+    // 旧任务在跑：确认框里写明「按新配置重新开始」，用户确认后才动它
+    const sa = startAtValue();
+    const n = batchValue();
+    const cfg = [sa ? `${sa} 开始` : "", n > 0 ? `每 ${n} 章一批、批间隔 ${batchGapValue()} 秒` : "不分批"].filter(Boolean).join("，");
+    if (!confirm(`已有定时任务在跑。按新配置重新开始？\n新配置：${cfg}\n（旧任务当前正在提交的那一章不受影响，后续章节按新配置提交）`)) return;
+    setPubStatus("🔄 正在按新配置重新开始…", "warn"); // 确认后的即时反馈；旧任务收尾与新任务连接阶段会接着沿用这条文案
+    uplog("▶ 确定：已有定时任务在跑，按新配置重新开始（当前正在提交的那一章不受影响）", "warn");
+  }
+  await go();
 };
 
 // ⑤ 章节总表：本地书目录 × 番茄端已上传。有卷时按「卷 + 章节」对齐，无卷时按章节号对齐（前端分页 20/50/100；所有行常驻 DOM，翻页只切显隐）
@@ -1130,7 +1367,7 @@ function renderMerged() {
     tr.innerHTML = `<td><input type="checkbox" class="mck" data-key="${row.key}" ${mSelSet.has(row.key) ? "checked" : ""}></td>
       <td>${row.num ?? "—"}</td><td>${volCell}</td>
       <td>${row.local ? row.local.publishTitle : vTitle(row.remote)}${hints.length ? `<div class="hint">${hints.join(" · ")}</div>` : ""}</td>
-      <td>${status}</td><td>${wc}</td>
+      <td>${status}</td><td style="white-space:nowrap" class="plan"></td><td>${wc}</td>
       <td style="white-space:nowrap"><button class="ghost m-up" data-key="${row.key}" ${row.local ? "" : "disabled"} title="${row.remote ? "更新番茄端已有章节" : "上传到番茄端（全新章节）"}">${row.local ? (row.remote ? "↻ 更新" : "⬆ 上传") : "—"}</button>
         <button class="ghost m-del" data-key="${row.key}" ${row.remote ? "" : "disabled"} style="color:var(--err)" title="删除番茄端章节（不可恢复）">✕</button></td>`;
     tb.appendChild(tr);
@@ -1168,6 +1405,13 @@ function setRowState(row, kind, text) {
   tr.children[4].innerHTML = `<span style="color:${color}">${text}</span>`;
   const btn = tr.querySelector(".m-up");
   if (btn) btn.disabled = kind === "warn";
+}
+// 定时任务「计划」列（children[5]）：写这一章的计划提交时刻（fmtPlanned 跨天格式）；ms 为 null = 清空。
+// 任务开跑时一次性写满全部行；发布结束后合并表重建、该列自然清空（与状态列的上传时间同为瞬态）
+function setPlanCell(row, ms) {
+  const tr = mergedTrByKey.get(row.key);
+  if (!tr || !tr.children[5]) return;
+  tr.children[5].textContent = ms == null ? "" : fmtPlanned(ms);
 }
 // 当前页跟到正在上传的章节所在页（分页表下让它可见）
 function followRowPage(row) {
@@ -1364,6 +1608,7 @@ showTab(1);
   window.__updateAutoChecked = true; // 自检用标记：确认启动自动检查确实被触发
   checkUpdate(true).catch(() => {}); // 启动后自动查一次 GitHub 更新（静默：只有发现新版本才提示，且提示会闪烁）
   await loadUiPrefs(); // 先取回记忆选项（回填 AI/检测/下载控件；目标书回填在 loadNovels 里判断）
+  restorePubTask(); // 定时任务上次现场恢复（web-state.json 的 pub_task）：配置回填空项 + 状态文案（见 restorePubTask）
   const st = await loadStatus().catch(() => null);
   api("/api/book-dir")
     .then((r) => { if (r.dir) $("bk-dir").value = r.dir; })

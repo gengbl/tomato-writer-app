@@ -3,7 +3,8 @@
   "productName": "qidian-writer-app",
   "executableName": "qidian-writer-app",
   "directories": {
-    "output": "dist-app"
+    "output": "dist-app",
+    "buildResources": "qidian/build"
   },
   "extraMetadata": {
     "main": "qidian/electron/main.mjs"
@@ -11,6 +12,7 @@
   "files": [
     "qidian/**",
     "!qidian/data/**",
+    "!qidian/build/**",
     "platforms/**",
     "package.json"
   ],

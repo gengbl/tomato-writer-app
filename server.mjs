@@ -620,8 +620,9 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // 界面选项记忆（用户要求：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔 下次启动自动回填）：
+      // 界面选项记忆（用户要求：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔/定时发布配置 下次启动自动回填）：
       // 与书目录同一个 web-state.json；只收白名单键，前端启动时 GET 回填、控件 change 时 POST。
+      // pub_task = 定时任务工作状态记忆（JSON 字符串：配置 + 进度 + state），下次启动恢复现场用（前端 restorePubTask）。
       case "GET /api/prefs": {
         json(res, 200, { ok: true, prefs: loadState() });
         return;
@@ -629,7 +630,7 @@ const server = http.createServer(async (req, res) => {
       case "POST /api/prefs": {
         const body = await readBody(req);
         const patch = {};
-        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book", "pub_gap"]) {
+        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book", "pub_gap", "pub_batch", "pub_batch_gap", "pub_start_at", "pub_task"]) {
           const v = body[k];
           if (v !== undefined && v !== null && v !== "") patch[k] = String(v);
         }
@@ -885,6 +886,32 @@ const server = http.createServer(async (req, res) => {
           gapSec = Math.min(300, Math.max(0, gapSec)); // 上限兜底，防误填巨大值把上传卡死
         }
         const gapMs = Math.round(gapSec * 1000);
+        // 定时发布（分批）：batch_size = 每批章数（0/缺省 = 不分批，单批一次发完 = 老行为）；
+        // batch_gap_sec = 批间隔（秒）——从「上一批第一章的提交时刻」起算到下一批开始；
+        // 上一批发得比间隔久 → 下一批立即接上（单循环串行，不补发等待）；
+        // 批间等待复用 gapSleep 分段睡 → 「⏹ 停止上传」在任何时刻都能停。配置记忆在 web-state.json 的 pub_batch / pub_batch_gap
+        let batchSize = 0;
+        if (body.batch_size !== undefined && body.batch_size !== null && body.batch_size !== "") {
+          batchSize = Math.round(Number(body.batch_size));
+          if (!Number.isFinite(batchSize)) throw new TomatoApiError(-2, "batch_size 必须是数字（章）");
+          batchSize = Math.min(500, Math.max(0, batchSize));
+        }
+        let batchGapSec = 3600;
+        if (body.batch_gap_sec !== undefined && body.batch_gap_sec !== null && body.batch_gap_sec !== "") {
+          batchGapSec = Number(body.batch_gap_sec);
+          if (!Number.isFinite(batchGapSec)) throw new TomatoApiError(-2, "batch_gap_sec 必须是数字（秒）");
+          batchGapSec = Math.min(604800, Math.max(0, batchGapSec)); // 上限 7 天，防误填巨大值
+        }
+        const batchGapMs = Math.round(batchGapSec * 1000);
+        const batchCount = batchSize > 0 ? Math.ceil(items.length / batchSize) : 1;
+        // 定时发布：start_at = 开始时刻「HH:MM」（24 小时制；空 = 不填开始时刻，进入上传即开始）；
+        // 今天未到点 → 等到点再发第一章（复用 gapSleep 分段睡，「⏹ 停止上传」随时能停）；已过点 → 立即开始（不顺延明天）。
+        // 配置记忆在 web-state.json 的 pub_start_at
+        let startAt = "";
+        if (body.start_at !== undefined && body.start_at !== null) {
+          startAt = String(body.start_at).trim();
+          if (startAt && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(startAt)) throw new TomatoApiError(-2, "start_at 必须是 HH:MM（24 小时制时刻）");
+        }
         // stream=1 → 逐章回推进度（NDJSON，一行一个事件），界面据此实时更新状态与日志窗口；不带 stream 时行为不变（一次性回 results）
         const streaming = Boolean(body.stream);
         const { emit } = createNdjson(res, streaming);
@@ -941,11 +968,50 @@ const server = http.createServer(async (req, res) => {
         };
         const pushResult = (idx, r) => {
           results.push(r);
-          emit({ type: "chap", i: idx, total: items.length, title: r.title, ok: r.ok, updated: r.updated, volume: r.volume, error: r.error, checks: r.checks });
+          // at = 这一章的上传时刻（毫秒）：定时发布模式下前端给每章状态/日志行附加「HH:MM:SS」上传时间显示
+          emit({ type: "chap", i: idx, total: items.length, title: r.title, ok: r.ok, updated: r.updated, volume: r.volume, error: r.error, checks: r.checks, at: Date.now() });
         };
-        emit({ type: "start", total: items.length, gap_ms: gapMs });
+        emit({ type: "start", total: items.length, gap_ms: gapMs, batch_size: batchSize, batch_gap_ms: batchGapMs, start_at: startAt });
+        if (startAt) {
+          // 开始时刻：今天的 HH:MM 未到 → 等到点再开始（分段睡，停止按钮即时生效）；已过 → 立即开始
+          const [hh, mm] = startAt.split(":").map(Number);
+          const at = new Date();
+          at.setHours(hh, mm, 0, 0);
+          const wait = at.getTime() - Date.now();
+          if (wait > 0) {
+            const mins = Math.ceil(wait / 60000);
+            const dur = mins >= 60 ? (mins % 60 ? `${Math.floor(mins / 60)} 小时 ${mins % 60} 分钟` : `${mins / 60} 小时`) : `${mins} 分钟`;
+            emit({ type: "log", text: `⏱ 定时等待：${startAt} 开始发布（约 ${dur}后，共 ${items.length} 章）` });
+            await gapSleep(wait);
+          } else {
+            emit({ type: "log", text: `⏱ 开始时刻 ${startAt} 今天已过，立即开始` });
+          }
+        }
+        // 时刻显示（跨天正常往后走）：当天 → HH:MM:SS；次日 → 「次日 HH:MM」；更晚 → 「M-D HH:MM」
+        const fmtClockAt = (ms) => {
+          const d = new Date(ms);
+          const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+          const startOfDay = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+          const days = Math.round((startOfDay(d) - startOfDay(new Date())) / 86400000);
+          if (days <= 0) return `${hm}:${String(d.getSeconds()).padStart(2, "0")}`;
+          if (days === 1) return `次日 ${hm}`;
+          return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${hm}`;
+        };
+        let batchStartMs = 0; // 上一批第一章的提交时刻（批间隔从它起算；0 = 还没发过任何批）
         for (let idx = 0; idx < items.length; idx++) {
           if (stopped) break; // 已停止：后续章节不再提交（番茄只能追加，中断后用「继续上传全书」接着发）
+          if (batchSize > 0 && idx % batchSize === 0 && idx > 0) {
+            // 批间隔：等到「上一批第一章提交时刻 + 间隔」到点；上一批超时则立刻开始（不补等）
+            // 等待跨天时（如 23:xx 开始、间隔数小时）日志显示「次日 HH:MM」，时刻正常往后走
+            const wait = batchStartMs + batchGapMs - Date.now();
+            if (wait > 0) {
+              emit({ type: "log", text: `⏱ 定时等待：${fmtClockAt(Date.now() + wait)} 开始第 ${idx / batchSize + 1}/${batchCount} 批（已提交 ${idx} 章）` });
+            }
+            await gapSleep(Math.max(0, wait)); // 分段睡：批间等待期间点停止也能立刻生效
+            if (stopped) break;
+            emit({ type: "log", text: `▶ 开始第 ${idx / batchSize + 1}/${batchCount} 批（定时发布）` });
+          }
+          if (batchSize > 0 && idx % batchSize === 0) batchStartMs = Date.now(); // 本批第一章开始提交 → 记下批间隔的起算点
           const it = items[idx];
           emit({ type: "chap", i: idx, total: items.length, title: it.title, action: "start" });
           try {
