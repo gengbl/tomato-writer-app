@@ -9,7 +9,7 @@ import path from "node:path";
 import fs from "node:fs";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, Menu, dialog, ipcMain, nativeImage, session, shell, Tray, webContents } from "electron";
+import { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, webContents } from "electron";
 
 // Win10 集显/老驱动下 Chromium 合成器可能画不出页面 → 整窗纯白（页面其实没渲染）。
 // 本工具界面不需要 GPU，强制软件渲染修掉这类白屏（必须在 app ready 前调用）。
@@ -97,9 +97,6 @@ const LOGIN_PARTITION = "persist:tomato-login";
 
 let mainWin = null;
 let attachedGuest = null; // 界面内嵌登录 webview 的 webContents（前端经 /api/login/attach 上报）
-let tray = null; // 托盘图标（启动即建；定时任务最小化到托盘后，点托盘恢复主窗口）
-let taskRunning = false; // 定时任务是否在跑（渲染进程经 preload 的 taskRunning 桥发 "task-running"）：关窗时据此问「关闭还是最小化到托盘」
-let isQuitting = false; // 正在退出（托盘菜单「退出」/ 关窗提示选「关闭」）：close 事件不再拦
 
 // 每次登录从干净 Cookie 开始：残留的过期 sessionid 会干扰「登录成功」判定
 function loginSession() {
@@ -142,7 +139,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on("second-instance", () => {
     if (mainWin) {
       if (mainWin.isMinimized()) mainWin.restore();
-      mainWin.show(); // 可能被最小化到托盘了（hide 状态）：再双击图标也恢复出来
+      mainWin.show(); // 被最小化到任务栏等情况：再双击图标也恢复出来
       mainWin.focus();
     }
   });
@@ -192,31 +189,9 @@ if (!app.requestSingleInstanceLock()) {
     mainWin.webContents.setUserAgent(UA);
     // 页面 <title> 会随番茄页面变，锁死为工具名
     mainWin.on("page-title-updated", (e) => e.preventDefault());
-    // 定时任务在跑时关窗口，问「关闭还是最小化到托盘」（用户要求）：
-    // 关闭 = 窗口销毁 → window-all-closed → app.quit()，任务中断（已提交的那一章不受影响）；
-    // 最小化到托盘 = hide 窗口、任务后台继续跑（点托盘恢复，见下方 tray）。退出中/任务没在跑不拦。
-    mainWin.on("close", (e) => {
-      if (isQuitting || !taskRunning) return;
-      e.preventDefault();
-      dialog
-        .showMessageBox(mainWin, {
-          type: "question",
-          buttons: ["关闭", "最小化到托盘"],
-          defaultId: 1, // 默认「最小化到托盘」：别误杀正在跑的任务
-          cancelId: 1, // Esc 同「最小化到托盘」
-          title: "定时任务运行中",
-          message: "定时任务还在运行",
-          detail: "关闭窗口会中断定时任务（已提交的那一章不受影响）。要最小化到托盘、让它在后台继续跑吗？",
-        })
-        .then(({ response }) => {
-          if (response === 1) mainWin.hide(); // 最小化到托盘：任务继续
-          else {
-            isQuitting = true; // 关闭：放行，window-all-closed → app.quit() 接管
-            mainWin.close();
-          }
-        })
-        .catch(() => {});
-    });
+    // 关窗即退出（2026-12-26 按用户要求移除「定时任务关窗问 关闭/最小化到托盘」与托盘）：
+    // 窗口销毁 → window-all-closed → app.quit()，定时任务在跑也一样——剩余章节不再提交，
+    // 但已设番茄端定时的章由番茄服务器到点自动发布，不依赖本机
     mainWin.on("closed", () => (mainWin = null));
     // 应用菜单被移除（见下方 setApplicationMenu(null)），DevTools 的默认快捷键失效，这里自己接 F12 / Ctrl+Shift+I
     mainWin.webContents.on("before-input-event", (_e, input) => {
@@ -538,6 +513,19 @@ if (!app.requestSingleInstanceLock()) {
               const selAll取消 = mSelSet.size === 0 && $("btn-mselall").textContent === "全选";
               $("btn-mselall").click();
               const selAll恢复 = mSelSet.size === chapters.length && $("btn-mselall").textContent === "取消全选";
+              // 章节预览（每行「👁 预览」）：45 行都有按钮；点第 1 行 → 弹窗显示发布标题 + mdToHtml 渲染的正文
+              // （走真 /api/chapter-preview——假 fetch 桩还没装，这里是真 fetch）；✕ 关闭
+              const prevBtns = [...document.querySelectorAll("#tbl-merged tbody tr .m-prev")];
+              prevBtns[0].click();
+              await new Promise((r) => setTimeout(r, 250));
+              const 预览弹窗 = {
+                按钮数: prevBtns.length,
+                打开: getComputedStyle($("preview-mask")).display !== "none",
+                标题: $("preview-title").textContent,
+                正文: $("preview-body").innerHTML,
+              };
+              $("btn-preview-close").click();
+              const 预览已关 = getComputedStyle($("preview-mask")).display === "none";
               clearUplog();
               const origApi = window.api;
               const origFetch = window.fetch;
@@ -641,15 +629,38 @@ if (!app.requestSingleInstanceLock()) {
                 日志滚到底: $("uplog-body").scrollHeight > $("uplog-body").clientHeight && $("uplog-body").scrollTop > 0,
                 面板: getComputedStyle($("uplog-panel")).display,
                 高度比: Math.round(($("uplog-body").clientHeight / window.innerHeight) * 100),
+                pub停: getComputedStyle($("btn-pub-stop")).display, // 「⏹ 停止定时任务」可见性：只有定时任务进行中才显示
               });
               $("pub-gap").value = "2"; // 上传间隔（秒）：界面配置应原样带给后端
               $("pub-batch").value = "10"; // 定时发布：每批章数
-              $("pub-batch-gap").value = "5"; // 定时发布：批间隔（秒）
+              $("pub-batch-gap").value = "5"; // 定时发布：章间隔（秒）
               $("pub-start-at").value = "23:59"; // 定时发布：开始时间（HH:MM）
               $("pub-batch").dispatchEvent(new Event("input")); // 触发定时发布分组的实时预览
               $("pub-batch-gap").dispatchEvent(new Event("input"));
               $("pub-start-at").dispatchEvent(new Event("input"));
+              // —— 批次安排条目 UI（2026-12-26 加，同日改「只展开第 1 批 + 逐章可改」）：45 章 / 每批 10 → 第 1 批 10 条；
+              //    手改的章保留时间、改每批章数只调第 1 批行数不重算手改 ——
+              const bpList = () => [...document.querySelectorAll("#pub-batch-plan-list input[type=datetime-local]")];
+              const 批次显示 = getComputedStyle($("pub-batch-plan")).display !== "none";
+              const 批次条数 = bpList().length;
+              const 手改时刻 = Date.now() + 5 * 3600 * 1000;
+              window.chapterManual.set(1, 手改时刻);
+              $("pub-batch").dispatchEvent(new Event("input")); // 重渲染：第 2 章用手动时刻、带「已改」标记
+              const 手改行一致 = bpList()[1].value === window.toLocalInputValue(手改时刻);
+              const 已改标记 = $("pub-batch-plan-list").textContent.includes("已改");
+              const 摘要带第1批 = $("pub-batch-plan-sum").textContent.includes("第1批");
+              $("pub-batch").value = "5"; // 改每批章数 → 第 1 批只剩 5 行，手改的章（下标 1）时间保留
+              $("pub-batch").dispatchEvent(new Event("input"));
+              const 改后条数 = bpList().length;
+              const 改后手改保留 = bpList()[1].value === window.toLocalInputValue(手改时刻);
+              // 恢复现场：清手改 + 每批章数回 10（别影响后面全书上传的计划列/请求体断言）
+              window.chapterManual.clear();
+              $("pub-batch").value = "10";
+              $("pub-start-at").dispatchEvent(new Event("input"));
+              const 恢复条数 = bpList().length;
               const 预览开 = $("pub-batch-preview").textContent;
+              const rowSeenBase1 = rowSeen.length; // 全书上传（立即发布）基线：之后的 setRowState 不应带「HH:MM:SS」上传时间
+              const planBase1 = planSeen.length; // 计划列基线：全书上传（立即发布）不该写计划列
               const p = $("btn-publish-all").onclick();
               await new Promise((r) => setTimeout(r, 150));
               const s1 = snap();
@@ -657,10 +668,15 @@ if (!app.requestSingleInstanceLock()) {
               const mid = snap();
               await p;
               const 间隔秒 = pubLast.gap_sec; // 全书上传带过去的间隔
-              const 批章数 = pubLast.batch_size; // 定时发布：每批章数透传
-              const 批间隔秒 = pubLast.batch_gap_sec; // 定时发布：批间隔透传
-              const 开始时刻 = pubLast.start_at; // 定时发布：开始时间透传
-              const plan1 = planSeen.slice(); // 全书上传是第一个定时任务（批=10/开始 23:59/间隔 2 秒）：计划列应写满全部 45 章，且 DOM 单元格文字与 fmtPlanned 一致
+              // 全书上传 = 立即发布（2026-12-26 改：只有定时发布分组的「▶ 确定」走番茄端定时）：
+              // 定时发布配置填着（批=10/章间隔=5/开始 23:59）请求体也应是 batch_size=0 / start_at=""
+              const 批章数 = pubLast.batch_size;
+              const 批间隔秒 = pubLast.batch_gap_sec;
+              const 开始时刻 = pubLast.start_at;
+              const 立即 = {
+                计划未写: planSeen.length === planBase1, // 计划列一格不写（只有定时任务才写）
+                章无时间: !rowSeen.slice(rowSeenBase1).some((x) => /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/.test(x.text)), // 每章状态不带上传时间
+              };
               await new Promise((r) => setTimeout(r, 250)); // 发布结束后服务端会自动刷新一次（只刷状态、保留当前页）
               const after = snap();
               const 勾选 = mSelSet.size;
@@ -689,7 +705,7 @@ if (!app.requestSingleInstanceLock()) {
               const r1前 = cellOf(0);
               $("pub-gap").value = ""; // 间隔清空 → 应回落到默认 1 秒
               $("pub-batch").value = ""; // 每批章数清空 → 应回落到默认 0（不分批）
-              $("pub-batch-gap").value = ""; // 批间隔清空 → 应回落到默认 3600 秒
+              $("pub-batch-gap").value = ""; // 章间隔清空 → 应回落到默认 3600 秒
               $("pub-start-at").value = ""; // 开始时间清空 → 应回落为空（不等待）
               $("pub-batch").dispatchEvent(new Event("input")); // 清空后预览应回到「未开启」
               $("pub-batch-gap").dispatchEvent(new Event("input"));
@@ -716,13 +732,7 @@ if (!app.requestSingleInstanceLock()) {
                 计划未写: planSeen.length === planBase2, // 定时配置全清空（开始时刻空 + 不分批）→ 计划列一格都不写
               };
               // —— 停止按钮：上传进行中点「⏹ 停止上传」→ 后续章节不再提交 ——
-              // 重新填上定时发布配置：状态栏（#pub-status）只在配了开始时间/分批时才活跃，这里顺带验证「已停止」文案
-              $("pub-batch").value = "10";
-              $("pub-batch-gap").value = "5";
-              $("pub-start-at").value = "23:59";
-              $("pub-batch").dispatchEvent(new Event("input"));
-              $("pub-batch-gap").dispatchEvent(new Event("input"));
-              $("pub-start-at").dispatchEvent(new Event("input"));
+              // （全书上传 = 立即发布，与定时发布配置无关：配置保持续传场景的清空状态；「⏹ 停止定时任务」也不应出现）
               clearUplog();
               const rowKeep = rowOf(19); // 第 20 章：停在第 1 页时它一定还没轮到
               const cellKeep前 = (rowKeep.children[4] || {}).textContent || "";
@@ -730,12 +740,14 @@ if (!app.requestSingleInstanceLock()) {
               await new Promise((r) => setTimeout(r, 120));
               const 停止按钮显示中 = getComputedStyle($("btn-publish-stop")).display;
               const 停止2显示中 = getComputedStyle($("btn-publish-stop2")).display; // 章节总表操作行的第二个停止按钮
+              const 定时停隐藏 = getComputedStyle($("btn-pub-stop")).display === "none"; // 立即发布不显示「⏹ 停止定时任务」
               const 已上传中 = cells().filter((t) => t.includes("已上传")).length;
               $("btn-publish-stop2").click(); // 点新加的第二个按钮，验证它也能停
               await p3;
               const 停止 = {
                 进行中显示: 停止按钮显示中,
                 进行中显示2: 停止2显示中,
+                定时停隐藏,
                 收到signal: 收到signal,
                 已上传中,
                 状态: $("pub-status").textContent, // 定时任务状态栏：被停止后应显示「已停止」
@@ -748,16 +760,39 @@ if (!app.requestSingleInstanceLock()) {
                 按钮文字2: $("btn-publish-stop2").textContent,
                 未轮到的行未动: ((rowOf(19).children[4] || {}).textContent || "") === cellKeep前,
               };
-              // —— ▶ 确定（定时发布分组）：按定时配置立即开始（发布范围同「继续上传全书」）——
-              // 此时番茄端仍是前 40 章 → 应从第 41 章起发 5 章；配了开始时间/分批 → 状态栏应显示运行进度
-              remoteN = 40;
+              // —— ▶ 确定（定时发布分组，唯一走番茄端定时的入口；2026-12-26 改「只有确定走定时」）——
+              // 重新填上定时发布配置（续传场景清空过；后面的确定 B/重设/停止定时任务都沿用这套）
+              $("pub-batch").value = "10";
+              $("pub-batch-gap").value = "5";
+              $("pub-start-at").value = "23:59";
+              $("pub-batch").dispatchEvent(new Event("input"));
+              $("pub-batch-gap").dispatchEvent(new Event("input"));
+              $("pub-start-at").dispatchEvent(new Event("input"));
+              // A：remoteN=0 → 45 章全要传 → 定时配置透传 + 计划列写满 45 章（批内 5000ms / 批边界 86355000ms）
+              remoteN = 0;
               await new Promise((r) => setTimeout(r, 250)); // 等停止场景结束时的自动刷新落定
+              clearUplog();
+              const planBaseA = planSeen.length; // 确定 A 的计划列基线
+              const pA = $("btn-pub-go").onclick();
+              await pA;
+              const planA = planSeen.slice(planBaseA);
+              const 确定A = {
+                请求章数: pubLast.items.length,
+                批章数: pubLast.batch_size,
+                批间隔秒: pubLast.batch_gap_sec,
+                开始时刻: pubLast.start_at,
+                状态: $("pub-status").textContent,
+                摘要: $("msg-publish").textContent,
+              };
+              await new Promise((r) => setTimeout(r, 250)); // 等确定 A 收尾的自动刷新落定
+              // B：番茄端仍是前 40 章 → 应从第 41 章起发 5 章（发布范围=第一个未上传章起）；状态栏显示最终进度
+              remoteN = 40;
               clearUplog();
               // 每章状态的「HH:MM:SS」上传时间靠 rowSeen 钩子抓（发布结束后 doPublish 会不 await 地刷新合并表、状态列回远端态，await 后再读单元格是竞态）
               const planBase4 = planSeen.length; // 计划列基线：确定场景应新写 5 章（第 41~45 章）
               const p4 = $("btn-pub-go").onclick();
               await p4;
-              const plan4 = planSeen.slice(planBase4); // 确定场景的计划列：5 章、单批（5≤10）、间隔 1 秒（pub-gap 此前被清空回落 1）→ 相邻章恰差 1000ms
+              const plan4 = planSeen.slice(planBase4); // 确定场景的计划列：5 章、单批（5≤10）、章间隔 5 秒（pub-batch-gap=5）→ 相邻章恰差 5000ms
               const 章41文案 = rowSeen.filter((x) => x.li === 40).map((x) => x.text).join("|");
               const 章45文案 = rowSeen.filter((x) => x.li === 44).map((x) => x.text).join("|");
               const 确定 = {
@@ -772,97 +807,119 @@ if (!app.requestSingleInstanceLock()) {
                 日志: [...$("uplog-body").children].some((d) => d.textContent.includes("继续上传全书")),
                 摘要: $("msg-publish").textContent,
               };
-              // —— ▶ 确定重设：已有任务在跑时点「▶ 确定」→ 确认框写明「按新配置重新开始」→ 中断旧任务、按新配置重开（续传范围 5 章）——
+              // —— ▶ 确定重设：已有上传任务（立即发布）在跑时点「▶ 确定」→ 确认框写明「按定时发布配置重新开始」→ 中断旧任务、按定时配置重开（续传范围 5 章）——
               clearUplog();
               const confirms2 = []; // 收集全部确认框文案（旧任务/重设/新任务各弹一次，重设那条要单独认出来）
               window.confirm = (t) => { confirms2.push(String(t)); return true; };
               const 状态seen = []; // setPubStatus 钩子：「重设中」是瞬间态（会被新任务覆盖），靠钩子记录
               const origSetPubStatus = window.setPubStatus;
               window.setPubStatus = (text, cls) => { 状态seen.push(text); return origSetPubStatus(text, cls); };
-              const p5 = $("btn-publish-all").onclick(); // 旧任务：45 章全书上传（10ms/事件，150ms 时还在跑）
+              const p5 = $("btn-publish-all").onclick(); // 旧任务：45 章全书上传（立即发布；10ms/事件，150ms 时还在跑）
               await new Promise((r) => setTimeout(r, 150));
               const p6 = $("btn-pub-go").onclick();
               await p6;
               await p5;
-              const 重设框 = confirms2.find((t) => t.includes("已有定时任务在跑")) || "";
+              const 重设框 = confirms2.find((t) => t.includes("按定时发布配置重新开始")) || ""; // 旧任务是立即发布 → 措辞区分「上传任务」
               const 重设 = {
                 确认框: 重设框 !== "",
-                新配置文案: 重设框.includes("23:59 开始，每 10 章一批、批间隔 5 秒"),
+                新配置文案: 重设框.includes("23:59 开始，每 10 章一批（一批一天）、章间隔 5 秒"),
                 请求章数: pubLast.items.length,
                 请求首章: pubLast.items[0].title,
                 状态: $("pub-status").textContent,
-                日志: [...$("uplog-body").children].some((d) => d.textContent.includes("按新配置重新开始")),
+                日志: [...$("uplog-body").children].some((d) => d.textContent.includes("按定时发布配置重新开始")),
                 摘要: $("msg-publish").textContent,
                 见过运行中: 状态seen.some((t) => t.includes("定时任务运行中")),
                 见过重设中: 状态seen.some((t) => t.includes("正在按新配置重新开始")),
               };
               window.confirm = origConfirm;
               window.setPubStatus = origSetPubStatus;
-              // —— ⏹ 停止定时任务（btn-pub-stop）：定时任务进行中可见可点 → 停止后状态「已停止」、记录落盘 state=stopped、按钮隐藏 ——
-              // 用全书上传（45 章，10ms/事件）跑定时任务，150ms 时还在跑，够点停止
+              // —— ⏹ 停止定时任务（btn-pub-stop）：定时任务进行中可见可点 → 停止后状态「已停止」、按钮隐藏 ——
+              // 用「▶ 确定」（唯一走定时的入口；remoteN=0 → 45 章全量，10ms/事件）跑定时任务，150ms 时还在跑，够点停止
+              remoteN = 0;
+              await new Promise((r) => setTimeout(r, 250)); // 等重设场景结束时的自动刷新落定
               clearUplog();
-              const prefSaves = []; // saveUiPref 钩子：抓 pub_task 落盘（假 window.api 对 /api/prefs 回 null，真 web-state 不参与）
-              const origSaveUiPref = window.saveUiPref;
-              window.saveUiPref = (k, v) => { prefSaves.push({ k, v: String(v) }); return origSaveUiPref(k, v); };
-              const taskSeen = []; // notifyTaskRunning 信号（主进程关窗提示/托盘的数据源）
-              // 注意：window.taskRunning 是 contextBridge 暴露的（writable:false、configurable:false，赋值静默失败），
-              // 要包它上层的普通函数声明 notifyTaskRunning（与 saveUiPref 同一套路）
-              const origNotify = window.notifyTaskRunning;
-              window.notifyTaskRunning = (on) => { taskSeen.push(Boolean(on)); return origNotify(on); };
               window.confirm = () => true;
-              const p7 = $("btn-publish-all").onclick();
+              const p7 = $("btn-pub-go").onclick();
               await new Promise((r) => setTimeout(r, 150));
               const 停中显示 = getComputedStyle($("btn-pub-stop")).display;
               const 停中文案 = $("btn-pub-stop").textContent;
               const 停中可用 = $("btn-pub-stop").disabled === false;
               const 停中状态 = $("pub-status").textContent;
-              const 首存 = prefSaves.filter((x) => x.k === "pub_task").map((x) => JSON.parse(x.v));
               $("btn-pub-stop").click(); // 点「⏹ 停止定时任务」
               await p7;
               await new Promise((r) => setTimeout(r, 50)); // 等收尾的自动刷新落定
-              const 末存 = prefSaves.filter((x) => x.k === "pub_task").map((x) => JSON.parse(x.v)).pop() || null;
               const 停定时 = {
                 进行中显示: 停中显示,
                 进行中文案: 停中文案,
                 进行中可用: 停中可用,
                 进行中状态: 停中状态,
-                首存running: 首存.length > 0 && 首存[0].state === "running" && 首存[0].total === 45,
-                末存stopped: Boolean(末存 && 末存.state === "stopped" && 末存.total === 45 && 末存.done >= 3 && 末存.done <= 20),
                 状态: $("pub-status").textContent,
                 结束后显示: getComputedStyle($("btn-pub-stop")).display,
-                见过启动: taskSeen.includes(true),
-                见过收尾: taskSeen.includes(false),
               };
               window.confirm = origConfirm;
-              window.saveUiPref = origSaveUiPref;
-              window.notifyTaskRunning = origNotify;
-              // —— restorePubTask()：下次启动恢复现场（配置只回填空项 + 四种状态文案；损坏记录忽略；用户改过的配置不覆盖）——
-              const 恢复现场 = {};
-              const 设rec = (rec) => { uiPrefs.pub_task = JSON.stringify(rec); };
-              $("pub-start-at").value = ""; $("pub-batch").value = ""; $("pub-batch-gap").value = "";
-              设rec({ bookId: "9", bookName: "测试书", mode: "resume", total: 50, startAt: "08:00", batchSize: 10, batchGapSec: 60, gapSec: 1, startedAt: Date.now(), done: 20, ok: 18, fail: 2, state: "running" });
-              restorePubTask();
-              恢复现场.中断回填 = $("pub-start-at").value === "08:00" && $("pub-batch").value === "10" && $("pub-batch-gap").value === "60";
-              恢复现场.中断文案 = $("pub-status").textContent.includes("上次定时任务中断") && $("pub-status").textContent.includes("20/50");
-              $("pub-batch").value = "99"; // 用户已改过的配置不覆盖（pub-batch 填了 99 → 保持 99）
-              设rec({ total: 50, startAt: "08:00", batchSize: 10, batchGapSec: 60, done: 20, ok: 18, fail: 2, state: "running" });
-              restorePubTask();
-              恢复现场.不覆盖 = $("pub-batch").value === "99";
-              $("pub-batch").value = "";
-              设rec({ total: 50, startAt: "", batchSize: 0, batchGapSec: 0, done: 50, ok: 50, fail: 0, state: "done" });
-              restorePubTask();
-              恢复现场.完成文案 = $("pub-status").textContent.includes("上次任务已完成") && $("pub-status").textContent.includes("50 / 50");
-              设rec({ total: 50, done: 30, ok: 28, fail: 2, state: "failed" });
-              restorePubTask();
-              恢复现场.失败文案 = $("pub-status").textContent.includes("上次任务有失败") && $("pub-status").textContent.includes("失败 2");
-              设rec({ total: 50, done: 20, ok: 18, state: "stopped" });
-              restorePubTask();
-              恢复现场.停止文案 = $("pub-status").textContent.includes("上次任务已停止");
-              const 状态前 = $("pub-status").textContent;
-              uiPrefs.pub_task = "{{{损坏"; // 损坏记录：忽略、不抛错、状态不动
-              restorePubTask();
-              恢复现场.损坏忽略 = $("pub-status").textContent === 状态前;
-              uiPrefs.pub_task = "";
+              // —— ⏮ 撤销定时发布：全书/所选 → POST /api/timer/cancel（请求体形态）+ 确认框拦截 + 结果报告 ——
+              const undoAllBtn = $("btn-timer-cancel-all");
+              const undoSelBtn = $("btn-timer-cancel-sel");
+              const undoBtnsExist = !!undoAllBtn && !!undoSelBtn &&
+                undoAllBtn.textContent.includes("撤销全书定时") && undoSelBtn.textContent.includes("撤销所选定时");
+              // 扩展 window.api 桩：/api/timer/cancel 记请求体、按 cancelResp 回假结果（其余走原桩）
+              const prevApiUndo = window.api;
+              const cancelReqs = [];
+              let cancelResp = { total: 2, cancelled: 2, failed: 0, skipped: [], results: [
+                { item_id: "9000", title: "第1章 章1", ok: true },
+                { item_id: "9001", title: "第2章 章2", ok: true },
+              ] };
+              window.api = async (p, opts) => {
+                if (String(p).startsWith("/api/timer/cancel")) {
+                  cancelReqs.push(JSON.parse(opts.body));
+                  return cancelResp;
+                }
+                return prevApiUndo(p, opts);
+              };
+              // 全书：确认框取消 → 不发请求
+              let undoConfirmText = "";
+              window.confirm = (t) => { undoConfirmText = t; return false; };
+              await undoAllBtn.onclick();
+              const undoNoConfirm = cancelReqs.length === 0;
+              // 全书：确认 → 请求体只有 book_id（无 item_ids，服务端全书扫描）；报告含撤销章数
+              window.confirm = (t) => { undoConfirmText = t; return true; };
+              await undoAllBtn.onclick();
+              await new Promise((r) => setTimeout(r, 80)); // 等收尾的自动刷新落定
+              const undoAll = {
+                请求数: cancelReqs.length,
+                书: cancelReqs[0]?.book_id,
+                无itemIds: cancelReqs[0] && !("item_ids" in cancelReqs[0]),
+                报告: $("msg-publish").textContent,
+                确认框带撤销: undoConfirmText.includes("撤销"),
+                日志: [...$("uplog-body").children].some((d) => d.textContent.includes("撤销全书定时")),
+              };
+              // 所选：先让远端章进表（remoteN=45），勾前 3 行 → 请求体带这 3 行的 item_ids
+              remoteN = 45;
+              await loadRemoteChapters("9", { keepPage: true, keepSel: true });
+              await new Promise((r) => setTimeout(r, 80));
+              mSelSet = new Set(mergedRows.slice(0, 3).map((r) => r.key));
+              updateMSelCount();
+              window.confirm = () => true;
+              await undoSelBtn.onclick();
+              await new Promise((r) => setTimeout(r, 80));
+              const undoSel = {
+                请求数: cancelReqs.length,
+                itemIds: cancelReqs[1]?.item_ids,
+                报告: $("msg-verify").textContent,
+              };
+              // 全跳过：回 total=0 + skipped=3 → 报告「3 章已跳过」
+              cancelResp = { total: 0, cancelled: 0, failed: 0, results: [], skipped: [
+                { item_id: "9000", title: "第1章 章1", message: "该章未设定定时，已跳过" },
+                { item_id: "9001", title: "第2章 章2", message: "该章未设定定时，已跳过" },
+                { item_id: "9002", title: "第3章 章3", message: "该章未设定定时，已跳过" },
+              ] };
+              mSelSet = new Set(mergedRows.slice(0, 3).map((r) => r.key));
+              window.confirm = () => true;
+              await undoSelBtn.onclick();
+              await new Promise((r) => setTimeout(r, 80));
+              const undoSelSkip = { 报告: $("msg-verify").textContent };
+              window.api = prevApiUndo;
+              window.confirm = origConfirm;
               // —— 底部状态栏：悬停按钮显示 title（无 title 显示按钮文字），移开非按钮区域恢复「就绪」——
               const hover = (el) => el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
               hover($("btn-split"));
@@ -876,7 +933,7 @@ if (!app.requestSingleInstanceLock()) {
               );
               window.api = origApi;
               window.setRowState = origSetRowState;
-              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 间隔秒, 批章数, 批间隔秒, 开始时刻, plan1, plan4, 预览开, 预览关, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传, 停止, 确定, 重设, 停定时, 恢复现场, 收到signal, 状态栏悬停split, 状态栏悬停pub, 状态栏移开, 状态栏按钮无括号, selAll初始, selAll取消, selAll恢复 });
+              return JSON.stringify({ s1, mid, after, 勾选, 摘要, 间隔秒, 批章数, 批间隔秒, 开始时刻, 批次安排: { 显示: 批次显示, 条数: 批次条数, 手改行一致, 已改标记, 摘要带第1批, 改后条数, 改后手改保留, 恢复条数 }, 立即, planA, plan4, 确定A, 预览开, 预览关, 清除后, 关闭后面板, 关闭后按钮, 重开后面板, 高度, 恢复高度, 状态文案: [...stateSeen], 续传, 停止, 确定, 重设, 停定时, 收到signal, 状态栏悬停split, 状态栏悬停pub, 状态栏移开, 状态栏按钮无括号, selAll初始, selAll取消, selAll恢复, 预览弹窗, 预览已关, undoBtnsExist, undoNoConfirm, undoAll, undoSel, undoSelSkip });
             })()`);
             const got = JSON.parse(out);
             console.log("[selftest] 150ms=" + JSON.stringify(got.s1));
@@ -887,14 +944,14 @@ if (!app.requestSingleInstanceLock()) {
             console.log("[selftest] 摘要=" + got.摘要);
             console.log("[selftest] 续传=" + JSON.stringify(got.续传));
             console.log(`[selftest] 上传间隔 全书=${got.间隔秒}s 续传(空输入回落)=${got.续传.间隔秒}s`);
-            console.log(`[selftest] 定时发布 全书=每批${got.批章数}章/间隔${got.批间隔秒}s/开始${got.开始时刻 || "(空)"} 续传(空输入回落)=每批${got.续传.批章数}章/间隔${got.续传.批间隔秒}s/开始${got.续传.开始时刻 || "(空)"}`);
-            console.log(`[selftest] 计划列 全书=${got.plan1.length}章 确定=${got.plan4.length}章 续传未写=${got.续传.计划未写}`);
+            console.log(`[selftest] 立即发布 全书(定时配置填着也不走定时)=每批${got.批章数}章/间隔${got.批间隔秒}s/开始${got.开始时刻 || "(空)"}/计划未写=${got.立即.计划未写}/章无时间=${got.立即.章无时间} 续传=每批${got.续传.批章数}章/开始${got.续传.开始时刻 || "(空)"}`);
+            console.log(`[selftest] 定时发布(仅「▶ 确定」) 确定A=每批${got.确定A.批章数}章/间隔${got.确定A.批间隔秒}s/开始${got.确定A.开始时刻}/计划列${got.planA.length}章 确定B=开始${got.确定.开始时刻}/计划列${got.plan4.length}章 续传未写=${got.续传.计划未写}`);
             console.log(`[selftest] 定时发布预览 开="${got.预览开}" 关="${got.预览关}"`);
             console.log("[selftest] 停止=" + JSON.stringify(got.停止));
             console.log("[selftest] 确定按钮=" + JSON.stringify(got.确定));
             console.log("[selftest] 确定重设=" + JSON.stringify(got.重设));
             console.log("[selftest] 停止定时任务=" + JSON.stringify(got.停定时));
-            console.log("[selftest] 恢复现场=" + JSON.stringify(got.恢复现场));
+            console.log("[selftest] 撤销定时=" + JSON.stringify({ 按钮: got.undoBtnsExist, 拦截: got.undoNoConfirm, 全书: got.undoAll, 所选: got.undoSel, 跳过: got.undoSelSkip }));
             console.log(`[selftest] 状态栏 split="${got.状态栏悬停split}" pub="${got.状态栏悬停pub}" 移开="${got.状态栏移开}" 按钮无括号=${got.状态栏按钮无括号}`);
             const 四分之一 = (n) => n >= 22 && n <= 28;
             const 计划格式 = (t) => /^([0-9]{2}:[0-9]{2}:[0-9]{2}|次日 [0-9]{2}:[0-9]{2}|[0-9]{1,2}-[0-9]{2} [0-9]{2}:[0-9]{2})$/.test(t); // fmtPlanned 三种格式：当天 HH:MM:SS / 次日 HH:MM / M-D HH:MM
@@ -910,6 +967,12 @@ if (!app.requestSingleInstanceLock()) {
               got.after.页码.includes("第 3 / 3 页") &&
               got.after.已上传 === 45 &&
               got.勾选 === 45 &&
+              // 章节预览：每行都有「👁 预览」按钮、点开弹窗（发布标题 + mdToHtml 正文）、✕ 关闭
+              got.预览弹窗.按钮数 === 45 &&
+              got.预览弹窗.打开 === true &&
+              got.预览弹窗.标题 === "第1章 章1" &&
+              got.预览弹窗.正文.includes("<p>正文</p>") &&
+              got.预览已关 === true &&
               got.摘要.includes("成功 44 / 45") &&
               got.清除后 === 0 &&
               got.关闭后面板 === "none" &&
@@ -926,22 +989,38 @@ if (!app.requestSingleInstanceLock()) {
               // 上传间隔：界面填 2 秒 → 请求体 gap_sec=2；清空 → 回落默认 1 秒
               got.间隔秒 === 2 &&
               got.续传.间隔秒 === 1 &&
-              // 定时发布：界面填每批 10 章/间隔 5 秒 → 请求体透传；清空 → 回落默认（0 不分批 / 3600 秒）
-              got.批章数 === 10 &&
-              got.批间隔秒 === 5 &&
+              // 立即发布（2026-12-26 改：只有定时发布分组的「▶ 确定」走番茄端定时）：全书上传配置填着（批=10/章间隔=5/开始 23:59）
+              // → 请求体仍 batch_size=0 / batch_gap_sec=3600 / start_at=""，计划列不写、章状态不带时间、不显示「⏹ 停止定时任务」；
+              // 续传（空输入）→ 回落默认（0 不分批 / 3600 秒 / 空串）
+              got.批章数 === 0 &&
+              got.批间隔秒 === 3600 &&
+              got.开始时刻 === "" &&
+              got.s1.pub停 === "none" &&
+              got.立即.计划未写 === true &&
+              got.立即.章无时间 === true &&
               got.续传.批章数 === 0 &&
               got.续传.批间隔秒 === 3600 &&
-              // 定时发布分组：实时预览随输入更新（开启写「每 N 章一批 + 批间隔」，清空回到「未开启」）
+              // 定时发布分组：实时预览随输入更新（开启写「每 N 章一批（一批一天）+ 批内章间隔」，清空回到「未开启」）
               got.预览开.includes("每 10 章一批") &&
-              got.预览开.includes("批间隔 5 秒") &&
+              got.预览开.includes("批内章间隔 5 秒") &&
               got.预览关 === "未开启：全部章节一次发完" &&
-              // 定时发布：开始时间——界面填 23:59 → 请求体 start_at="23:59"、预览带开始时刻；清空 → 空串（不等待）
-              got.开始时刻 === "23:59" &&
+              // 定时发布：开始时间——界面填 23:59 → 「▶ 确定」请求体 start_at="23:59"、预览带开始时刻；清空 → 空串（不等待）
+              got.确定A.开始时刻 === "23:59" &&
               got.预览开.includes("23:59 开始") &&
               got.续传.开始时刻 === "" &&
+              // 批次安排条目：45章/每批10→只展开第1批 10 条可见；手改章时间一致+「已改」标记+摘要带「第1批」；改每批章数 5→5 条且手改保留；清手改回 10 条
+              got.批次安排.显示 === true &&
+              got.批次安排.条数 === 10 &&
+              got.批次安排.手改行一致 === true &&
+              got.批次安排.已改标记 === true &&
+              got.批次安排.摘要带第1批 === true &&
+              got.批次安排.改后条数 === 5 &&
+              got.批次安排.改后手改保留 === true &&
+              got.批次安排.恢复条数 === 10 &&
               // 停止上传：进行中两个按钮都可见、signal 传到 fetch（点的是第二个按钮）、停止后措辞正确、两处按钮复位、确实没把剩下的章发完
               got.停止.进行中显示 !== "none" &&
               got.停止.进行中显示2 !== "none" &&
+              got.停止.定时停隐藏 === true && // 立即发布不显示「⏹ 停止定时任务」
               got.停止.收到signal === true &&
               got.停止.已上传中 > 0 &&
               got.停止.摘要.includes("已停止") &&
@@ -952,7 +1031,14 @@ if (!app.requestSingleInstanceLock()) {
               got.停止.按钮文字 === "⏹ 停止上传" &&
               got.停止.按钮文字2 === "⏹ 停止上传" &&
               got.停止.未轮到的行未动 === true &&
-              // ▶ 确定：发布范围=从第一个未上传章起（第 41 章起共 5 章）、定时配置透传、状态栏显示最终进度（第 5 章模拟失败）
+              // ▶ 确定 A（remoteN=0 → 45 章全量）：定时配置透传（批=10/章间隔=5/开始 23:59）、状态栏最终进度（第 5 章模拟失败）
+              got.确定A.请求章数 === 45 &&
+              got.确定A.批章数 === 10 &&
+              got.确定A.批间隔秒 === 5 &&
+              got.确定A.状态.includes("已提交 45/45") &&
+              got.确定A.状态.includes("失败 1") &&
+              got.确定A.摘要.includes("成功 44 / 45") &&
+              // ▶ 确定 B：发布范围=从第一个未上传章起（第 41 章起共 5 章）、定时配置透传、状态栏显示最终进度（第 5 章模拟失败）
               got.确定.请求章数 === 5 &&
               got.确定.请求首章 === "第41章 章41" &&
               got.确定.批章数 === 10 &&
@@ -965,18 +1051,18 @@ if (!app.requestSingleInstanceLock()) {
               got.确定.章41带时间 === true &&
               got.确定.章45带时间 === true &&
               got.续传.r41无时间 === true &&
-              // 计划列（定时任务开跑时一次性写满）：全书上传写满 45 章、单元格文字=fmtPlanned 文案、相邻章恰差 2000ms
-              // （间隔 2 秒、批间隔 5 秒 < 一批 18 秒 → 批间接无缝）；「▶ 确定」写第 41~45 章（单批、间隔回落 1 秒 → 相邻差 1000ms）；
-              // 续传（定时配置全清空）一格不写
-              got.plan1.length === 45 &&
-              got.plan1.every((x, i) => x.li === i && x.dom === x.text && 计划格式(x.text)) &&
-              got.plan1.every((x, i) => i === 0 || x.ms - got.plan1[i - 1].ms === 2000) &&
+              // 计划列（定时任务开跑时一次性写满）：「▶ 确定」A 写满 45 章、单元格文字=fmtPlanned 文案、批内相邻章恰差 5000ms（章间隔）、
+              // 批边界差 86355000ms（= 1 天 - 9×章间隔，下一批向后顺延一天）；「▶ 确定」B 写第 41~45 章（单批、章间隔 5 秒 → 相邻差 5000ms）；
+              // 全书上传（立即发布）/ 续传一格不写
+              got.planA.length === 45 &&
+              got.planA.every((x, i) => x.li === i && x.dom === x.text && 计划格式(x.text)) &&
+              got.planA.every((x, i) => i === 0 || x.ms - got.planA[i - 1].ms === (i % 10 === 0 ? 86355000 : 5000)) &&
               got.plan4.length === 5 &&
               got.plan4.every((x, i) => x.li === 40 + i && x.dom === x.text && 计划格式(x.text)) &&
-              got.plan4.every((x, i) => i === 0 || x.ms - got.plan4[i - 1].ms === 1000) &&
+              got.plan4.every((x, i) => i === 0 || x.ms - got.plan4[i - 1].ms === 5000) &&
               got.续传.计划未写 === true &&
-              // ▶ 确定重设：确认框写明「按新配置重新开始」+ 新配置摘要；旧任务被中断后按续传范围（5 章）重开；
-              // 状态栏见过「定时任务运行中」与「正在按新配置重新开始」两个瞬间态（靠 setPubStatus 钩子，不靠定时快照）
+              // ▶ 确定重设：旧任务是立即发布（全书上传）→ 确认框写明「已有上传任务在跑。按定时发布配置重新开始？」+ 新配置摘要；
+              // 旧任务被中断后按定时配置重开（续传范围 5 章）；状态栏见过「定时任务运行中」与「正在按新配置重新开始」两个瞬间态（靠 setPubStatus 钩子）
               got.重设.确认框 === true &&
               got.重设.新配置文案 === true &&
               got.重设.请求章数 === 5 &&
@@ -986,27 +1072,26 @@ if (!app.requestSingleInstanceLock()) {
               got.重设.摘要.includes("成功 4 / 5") &&
               got.重设.见过运行中 === true &&
               got.重设.见过重设中 === true &&
-              // ⏹ 停止定时任务：定时任务进行中按钮可见/可点/文字正确、状态栏「运行中」；点它 → 收尾「已停止」、
-              // pub_task 记录先「running」后「stopped」（saveUiPref 钩子抓的，假 api 不写真 web-state）；结束后按钮隐藏；
-              // notifyTaskRunning 见过 true→false（主进程关窗提示/托盘的数据源）
+              // ⏹ 停止定时任务：定时任务进行中按钮可见/可点/文字正确、状态栏「运行中」；点它 → 收尾「已停止」、结束后按钮隐藏
               got.停定时.进行中显示 !== "none" &&
               got.停定时.进行中文案 === "⏹ 停止定时任务" &&
               got.停定时.进行中可用 === true &&
               got.停定时.进行中状态.includes("定时任务运行中") &&
-              got.停定时.首存running === true &&
-              got.停定时.末存stopped === true &&
               got.停定时.状态.includes("已停止") &&
               got.停定时.结束后显示 === "none" &&
-              got.停定时.见过启动 === true &&
-              got.停定时.见过收尾 === true &&
-              // restorePubTask 恢复现场：配置只回填空项（用户改过的不覆盖）+ 四种状态文案 + 损坏记录忽略不抛错
-              got.恢复现场.中断回填 === true &&
-              got.恢复现场.中断文案 === true &&
-              got.恢复现场.不覆盖 === true &&
-              got.恢复现场.完成文案 === true &&
-              got.恢复现场.失败文案 === true &&
-              got.恢复现场.停止文案 === true &&
-              got.恢复现场.损坏忽略 === true &&
+              // ⏮ 撤销定时发布：按钮存在；全书确认拦截/请求体只有 book_id/报告含章数；所选带 item_ids；全跳过报告
+              got.undoBtnsExist === true &&
+              got.undoNoConfirm === true &&
+              got.undoAll.请求数 === 1 &&
+              got.undoAll.书 === "9" &&
+              got.undoAll.无itemIds === true &&
+              got.undoAll.确认框带撤销 === true &&
+              got.undoAll.日志 === true &&
+              got.undoAll.报告.includes("已撤销 2 章") &&
+              got.undoSel.请求数 === 2 &&
+              JSON.stringify(got.undoSel.itemIds) === '["9000","9001","9002"]' &&
+              got.undoSel.报告.includes("已撤销 2 章") &&
+              got.undoSelSkip.报告.includes("3 章已跳过") &&
               // 状态栏：悬停 btn-split 显示其 title、悬停 btn-publish 显示其 title、移开恢复「就绪」、按钮文字无括号
               got.状态栏悬停split === "成功后生成下方章节总表" &&
               got.状态栏悬停pub === "逐章提交，遇错即停" &&
@@ -1106,6 +1191,15 @@ if (!app.requestSingleInstanceLock()) {
                 "第三章正常写法的正文，带标点。",
               ].join("\n")
             );
+            // 章节标题行夹具（2026-12 用户要求：单独章节文件的正文里有章节标题 → 内容标题代替文件名/目录名标题、标题行从正文去掉）：
+            // 平铺：01-文件名标题.md 正文开头「第一章 内容标题」→ 标题用「内容标题」、正文去掉标题行；02-无标题.md 正文无标题行 → 保持原行为
+            fs.mkdirSync(path.join(dir, "正文标题"), { recursive: true });
+            fs.writeFileSync(path.join(dir, "正文标题", "01-文件名标题.md"), "第一章 内容标题\n\n正文第一段。\n\n正文第二段。\n");
+            fs.writeFileSync(path.join(dir, "正文标题", "02-无标题.md"), "这是普通正文开头，不是标题。\n");
+            // 嵌套：目录名「目录名标题」、正文首行「# 第一章 内容标题」→ 标题用「内容标题」、章号仍按目录（第1章）
+            const nestedTitle = path.join(dir, "嵌套标题");
+            fs.mkdirSync(path.join(nestedTitle, "第01章-目录名标题"), { recursive: true });
+            fs.writeFileSync(path.join(nestedTitle, "第01章-目录名标题", "01-目录名标题.md"), "# 第一章 内容标题\n\n正文内容。\n");
             const out = await mainWin.webContents.executeJavaScript(`(async () => {
               const get = async (p) => {
                 const r = await window.api("/api/book-chapters?path=" + encodeURIComponent(p));
@@ -1131,6 +1225,9 @@ if (!app.requestSingleInstanceLock()) {
                 编码UTF16: await getRaw(${JSON.stringify(path.join(dir, "编码", "u16.txt"))}),
                 嵌套正文: (await getRaw(${JSON.stringify(nested)}))["章"],
                 连写: await get(${JSON.stringify(path.join(dir, "连写", "连写.md"))}),
+                正文标题: (await getRaw(${JSON.stringify(path.join(dir, "正文标题"))}))["章"],
+                嵌套标题: (await getRaw(${JSON.stringify(nestedTitle)}))["章"],
+                预览: await (await fetch("/api/chapter-preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "第一段\\n\\n第二段" }) })).json(),
               });
             })()`);
             const got = JSON.parse(out);
@@ -1145,6 +1242,9 @@ if (!app.requestSingleInstanceLock()) {
             console.log(`[selftest] 编码UTF16 章=${got["编码UTF16"]["章"].join(" / ")} 提醒=${got["编码UTF16"]["提醒"].join(" ")}`);
             console.log(`[selftest] 嵌套txt 正文=${got["嵌套正文"].join(" / ")}`);
             console.log(`[selftest] 连写 卷=${got["连写"]["卷"].join(" ")} 章=${got["连写"]["章"].join(" / ")} 提醒=${got["连写"]["提醒"].join(" ")}`);
+            console.log(`[selftest] 正文标题 章=${got["正文标题"].join(" / ")}`);
+            console.log(`[selftest] 嵌套标题 章=${got["嵌套标题"].join(" / ")}`);
+            console.log(`[selftest] 预览 html=${JSON.stringify(got["预览"].html)} 字数=${got["预览"].word_count}`);
             const 期望章 = ["书根|第1章 楔子", "甲卷|第2章 甲一", "甲卷|第3章 甲二", "乙卷|第4章 乙一", "乙卷|第5章 尾声"];
             const ok =
               got.txt.single === true &&
@@ -1172,7 +1272,14 @@ if (!app.requestSingleInstanceLock()) {
               got["连写"].single === true &&
               got["连写"]["卷"].join(",") === "争斗与善意(3)" &&
               got["连写"]["章"].join(",") === "争斗与善意|第1章 破碎,争斗与善意|第2章 收徒,争斗与善意|第3章 正常" &&
-              got["连写"]["提醒"].length === 0;
+              got["连写"]["提醒"].length === 0 &&
+              // 内容标题行代替文件名标题 + 标题行从正文去掉（平铺：01-文件名标题.md → 第1章 内容标题、正文只剩两段；02 无标题行 → 原行为）
+              got["正文标题"].join(",") === "第1章 内容标题|正文第一段。\n\n正文第二段。,第2章 无标题|这是普通正文开头，不是标题。" &&
+              // 嵌套：内容标题代替目录名标题、章号仍按目录（第1章）
+              got["嵌套标题"].join(",") === "第1章 内容标题|正文内容。" &&
+              // 预览接口：mdToHtml 空行分段 + 字数（去空白）
+              got["预览"].html === "<p>第一段</p>\n<p>第二段</p>" &&
+              got["预览"].word_count === 6;
             console.log(`[selftest] 结果：${ok ? "PASS ✅" : "FAIL ❌"}`);
             app.exit(ok ? 0 : 1);
           } else if (process.env.TOMATO_SELFTEST === "update") {
@@ -1395,7 +1502,7 @@ if (!app.requestSingleInstanceLock()) {
               r.记忆格式回填 = $("dl-format").value === "docx";
               r.记忆间隔回填 = $("pub-gap").value === "2.5"; // 上传间隔（秒）也走同一套记忆
               r.记忆批章数回填 = $("pub-batch").value === "10"; // 定时发布：每批章数序列化保存、下次打开恢复
-              r.记忆批间隔回填 = $("pub-batch-gap").value === "5"; // 定时发布：批间隔（秒）序列化保存、下次打开恢复
+              r.记忆批间隔回填 = $("pub-batch-gap").value === "5"; // 定时发布：章间隔（秒）序列化保存、下次打开恢复
               r.记忆开始时间回填 = $("pub-start-at").value === "09:30"; // 定时发布：开始时间（HH:MM）序列化保存、下次打开恢复
               $("pub-ai").value = "2";
               $("pub-ai").dispatchEvent(new Event("change"));
@@ -1425,7 +1532,7 @@ if (!app.requestSingleInstanceLock()) {
               r.后端往返 = Boolean(p1 && p1.ok === true && after && after.prefs && after.prefs.check_type === "full");
               r.后端间隔往返 = Boolean(after && after.prefs && after.prefs.pub_gap === "3"); // pub_gap 必须在白名单里
               r.后端批章数往返 = Boolean(after && after.prefs && after.prefs.pub_batch === "10"); // pub_batch 必须在白名单里
-              r.后端批间隔往返 = Boolean(after && after.prefs && after.prefs.pub_batch_gap === "5"); // pub_batch_gap 必须在白名单里
+              r.后端批间隔往返 = Boolean(after && after.prefs && after.prefs.pub_batch_gap === "5"); // pub_batch_gap（章间隔）必须在白名单里
               r.后端开始时间往返 = Boolean(after && after.prefs && after.prefs.pub_start_at === "08:00"); // pub_start_at 必须在白名单里
               r.白名单挡垃圾键 = Boolean(after && after.prefs && after.prefs.junk === undefined);
               await fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ check_type: (before && before.prefs && before.prefs.check_type) || "base", pub_gap: (before && before.prefs && before.prefs.pub_gap) || "1", pub_batch: (before && before.prefs && before.prefs.pub_batch) || "0", pub_batch_gap: (before && before.prefs && before.prefs.pub_batch_gap) || "3600", pub_start_at: (before && before.prefs && before.prefs.pub_start_at) || "" }) }).catch(() => {});
@@ -1469,30 +1576,6 @@ if (!app.requestSingleInstanceLock()) {
       });
       return r.canceled ? null : r.filePaths[0];
     });
-    // 托盘图标（定时任务最小化到托盘用，2026-12 加）：启动即建，点托盘恢复主窗口，右键菜单「显示主窗口 / 退出」。
-    // 图标用 build/icon.png（打包版在 asar 里，nativeImage.createFromPath 能直接读 asar 路径；build.files 已含该文件）；
-    // 图标缺失就不建托盘（别影响启动）。
-    const trayImg = nativeImage.createFromPath(path.join(SELF_DIR, "..", "build", "icon.png"));
-    if (!trayImg.isEmpty()) {
-      tray = new Tray(trayImg);
-      tray.setToolTip("番茄小说发布工具");
-      const showMain = () => {
-        if (!mainWin || mainWin.isDestroyed()) return;
-        if (mainWin.isMinimized()) mainWin.restore();
-        mainWin.show();
-        mainWin.focus();
-      };
-      tray.on("click", showMain);
-      tray.setContextMenu(
-        Menu.buildFromTemplate([
-          { label: "显示主窗口", click: showMain },
-          { type: "separator" },
-          { label: "退出", click: () => { isQuitting = true; app.quit(); } },
-        ])
-      );
-    }
-    // 渲染进程的「任务运行中」信号（preload 的 taskRunning 桥）：定时任务在跑时关窗口会问「关闭还是最小化到托盘」
-    ipcMain.on("task-running", (e, on) => { taskRunning = Boolean(on); });
     loginSession().setUserAgent(UA); // 内嵌登录页用普通 Chrome UA
     globalThis.__APP_ROOT__ = DATA_DIR;
     await import("../server.mjs"); // server 监听成功后经 __ON_LISTEN__ 开主窗口

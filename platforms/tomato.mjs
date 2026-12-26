@@ -60,8 +60,15 @@ export function createTomatoPlatform(ctx) {
     }
     if (j.code !== 0) {
       const msg = j.message || j.msg || "未知错误";
-      const hint = /登录|登陆|csrf|权限|未授权|token/i.test(msg) ? "（鉴权可能失效，请先刷新 Token）" : "";
-      log(`[api-err] ${pathName} code=${j.code} msg=${msg} data=${JSON.stringify(j.data ?? null)}`);
+      // 按 code/message 给排查提示：-2033「章节不允许定时发文」（2026-12-26 真实定时任务被拒）——
+      // 多方作者指南称番茄定时发布仅对签约作品开放（官方作品管理页按书籍 authorize_type 显示已签约徽章）；
+      // 提示进错误消息（界面可见）也进 app.log（排障时一眼看到该往签约/立即发布方向查）
+      const hint = /登录|登陆|csrf|权限|未授权|token/i.test(msg)
+        ? "（鉴权可能失效，请先刷新 Token）"
+        : j.code === -2033
+          ? "（番茄规则：定时发文可能仅对签约作品开放——可改用立即发布，或先签约再定时）"
+          : "";
+      log(`[api-err] ${pathName} code=${j.code} msg=${msg}${hint} data=${JSON.stringify(j.data ?? null)}`);
       throw new TomatoApiError(j.code, `${msg}${hint}（番茄 code=${j.code}，详情见 ${logFile}）`);
     }
     return j.data;
@@ -289,6 +296,23 @@ export function createTomatoPlatform(ctx) {
     return { risks };
   }
 
+  // 撤销定时发布（逆向自官方 ChapterManage chunk 4800 的「修改定时」弹框，2026-12-26）：
+  // POST /api/author/article/modify_timer/v0/，timer_type=1 设/改定时、timer_type=0 取消定时
+  //（章节回到未定时状态，之后可手动发布）。官方取消时 timer_time 原样传该章当前定时时刻、
+  // preview_type=2、preview_content="[]"（与设定时形态一致，仅 timer_type 不同）。
+  // 安全探测（2026-12-26，真实凭证）：不存在 item_id 回 code=-2004「章节不存在」——端点/鉴权/参数形态均通过。
+  // 章节列表 chapter_list/v1 条目的 timer_time 非空 = 已设定时的章（官方章节总表同此判定）。
+  async function cancelTimer(bookId, itemId, timerTime) {
+    return apiPost("/api/author/article/modify_timer/v0/", {
+      book_id: String(bookId),
+      item_id: String(itemId),
+      timer_type: 0,
+      timer_time: Number(timerTime) || 0,
+      preview_type: 2,
+      preview_content: "[]",
+    });
+  }
+
   return {
     id: "tomato",
     name: "番茄小说",
@@ -307,5 +331,6 @@ export function createTomatoPlatform(ctx) {
     fetchAllChapters,
     fetchChapterContent,
     preAudit,
+    cancelTimer,
   };
 }

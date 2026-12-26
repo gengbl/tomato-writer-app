@@ -16,6 +16,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
+import { marked } from "marked"; // 使用说明 Markdown → HTML（GET /api/guide，⑤ 使用说明 tab）
+import { GUIDE_MD } from "./guide-md.mjs"; // 使用说明的代码层内嵌兜底（npm run sync:guide 从 使用说明.md 生成）
 import { AppError } from "./platforms/shared/errors.mjs";
 import {
   chapterCore,
@@ -460,6 +462,22 @@ const server = http.createServer(async (req, res) => {
       res.end(globalThis.__BOOKBROWSE_JS__ ?? fs.readFileSync(path.join(__dirname(), "platforms/shared/bookbrowse.js")));
       return;
     }
+    // 使用说明（⑤ tab）：marked 渲染 HTML。文件优先（开发版改 使用说明.md 即时生效；打包版读 asar 内
+    // 副本，build.files 已含），文件缺失回落代码层内嵌的 GUIDE_MD（guide-md.mjs）——保证单独运行 app 也能显示
+    if (req.method === "GET" && url.pathname === "/api/guide") {
+      try {
+        let md;
+        try {
+          md = fs.readFileSync(path.join(__dirname(), "使用说明.md"), "utf8");
+        } catch {
+          md = GUIDE_MD;
+        }
+        json(res, 200, { html: marked.parse(md) });
+      } catch (e) {
+        json(res, 500, { error: `使用说明加载失败：${e.message}` });
+      }
+      return;
+    }
 
     switch (`${req.method} ${url.pathname}`) {
       // Token / Cookie 状态 + 建书额度预检
@@ -622,7 +640,7 @@ const server = http.createServer(async (req, res) => {
 
       // 界面选项记忆（用户要求：AI 申报/检测方法/下载模式与格式与目录/目标书/上传间隔/定时发布配置 下次启动自动回填）：
       // 与书目录同一个 web-state.json；只收白名单键，前端启动时 GET 回填、控件 change 时 POST。
-      // pub_task = 定时任务工作状态记忆（JSON 字符串：配置 + 进度 + state），下次启动恢复现场用（前端 restorePubTask）。
+      // （定时任务的跨进程「恢复现场」已于 2026-12-26 按用户要求移除：进度不再落盘，白名单不再有 pub_task）
       case "GET /api/prefs": {
         json(res, 200, { ok: true, prefs: loadState() });
         return;
@@ -630,7 +648,7 @@ const server = http.createServer(async (req, res) => {
       case "POST /api/prefs": {
         const body = await readBody(req);
         const patch = {};
-        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book", "pub_gap", "pub_batch", "pub_batch_gap", "pub_start_at", "pub_task"]) {
+        for (const k of ["use_ai", "check_type", "dl_mode", "dl_format", "dl_dir", "pub_book", "pub_gap", "pub_batch", "pub_batch_gap", "pub_start_at"]) {
           const v = body[k];
           if (v !== undefined && v !== null && v !== "") patch[k] = String(v);
         }
@@ -682,6 +700,15 @@ const server = http.createServer(async (req, res) => {
         const p = url.searchParams.get("path");
         if (!p) throw new TomatoApiError(-2, "请先指定书目录或文档（第 4 步输入路径或点「浏览」选择）");
         json(res, 200, bookChaptersPayload(p));
+        return;
+      }
+
+      // 章节内容预览（章节总表每行的「👁 预览」）：入参 = 解析好的正文（/api/book-chapters 的 content 字段），
+      // 返回实际提交番茄端的 HTML（与发布链路同一个 mdToHtml，空行分段）+ 字数。纯本地计算，不碰番茄接口
+      case "POST /api/chapter-preview": {
+        const body = await readBody(req);
+        const text = String(body.content ?? "");
+        json(res, 200, { html: mdToHtml(text), word_count: text.replace(/\s/g, "").length });
         return;
       }
 
@@ -864,6 +891,52 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // 撤销定时发布（2026-12-26 加）：对已提交（timer_status=1）的章节取消番茄端定时——到点不再自动发布，
+      // 之后可手动发布。逆向自官方 ChapterManage chunk（4800）「修改定时」弹框：modify_timer timer_type=0 = 取消定时。
+      // book_id 必填；item_ids 省略 = 全书（服务端扫描章节列表、挑出 timer_time 非空的章，与官方章节总表同判定）；
+      // 给了 item_ids = 只撤这些章（未定时/查不到的逐章报跳过）。逐章失败不中断（同下载流程），结果汇总返回。
+      case "POST /api/timer/cancel": {
+        const body = await readBody(req);
+        const bookId = String(body.book_id || "");
+        if (!bookId) throw new TomatoApiError(-2, "缺少 book_id");
+        const wantIds = Array.isArray(body.item_ids) ? body.item_ids.map((x) => String(x)).filter(Boolean) : null;
+        const all = await tomato.fetchAllChapters(bookId);
+        const idOf = (it) => String(it.item_id ?? it.id ?? "");
+        // timer_time 非空 = 已设定时的章（官方 e5 判定 timer_time.length===0 为无定时；"0" 一并视为无，防接口形态变化）
+        const timedOf = (it) => {
+          const t = String(it?.timer_time ?? "").trim();
+          return t.length > 0 && t !== "0";
+        };
+        const timed = all.filter((it) => it && timedOf(it));
+        let targets = timed;
+        const skipped = [];
+        if (wantIds) {
+          const set = new Set(wantIds);
+          targets = timed.filter((it) => set.has(idOf(it)));
+          const timedIds = new Set(targets.map(idOf));
+          for (const id of wantIds) {
+            if (timedIds.has(id)) continue;
+            const hit = all.find((it) => idOf(it) === id);
+            skipped.push({ item_id: id, title: hit ? String(hit.title ?? "") : "", message: hit ? "该章未设定定时，已跳过" : "章节不存在（可能已删除），已跳过" });
+          }
+        }
+        const results = [];
+        for (const it of targets) {
+          const itemId = idOf(it);
+          try {
+            await tomato.cancelTimer(bookId, itemId, it.timer_time);
+            results.push({ item_id: itemId, title: String(it.title ?? ""), ok: true });
+          } catch (e) {
+            results.push({ item_id: itemId, title: String(it.title ?? ""), ok: false, message: e.message });
+          }
+        }
+        const cancelled = results.filter((r) => r.ok).length;
+        const failed = results.length - cancelled;
+        logApp(`[timer-cancel] ${wantIds ? `指定 ${wantIds.length} 章` : "全书扫描"}：撤销 ${cancelled} / 失败 ${failed} / 跳过 ${skipped.length}`);
+        json(res, 200, { total: results.length, cancelled, failed, skipped, results });
+        return;
+      }
+
       // 批量发布：逐章处理，item 带 item_id = 更新已有章节（跳过 new_article），否则全新上传；
       // 每章先风险检查（基础必跑/全面可选）再 publish_article，遇错即停
       case "POST /api/publish": {
@@ -887,9 +960,9 @@ const server = http.createServer(async (req, res) => {
         }
         const gapMs = Math.round(gapSec * 1000);
         // 定时发布（分批）：batch_size = 每批章数（0/缺省 = 不分批，单批一次发完 = 老行为）；
-        // batch_gap_sec = 批间隔（秒）——从「上一批第一章的提交时刻」起算到下一批开始；
-        // 上一批发得比间隔久 → 下一批立即接上（单循环串行，不补发等待）；
-        // 批间等待复用 gapSleep 分段睡 → 「⏹ 停止上传」在任何时刻都能停。配置记忆在 web-state.json 的 pub_batch / pub_batch_gap
+        // batch_gap_sec = 章间隔（秒，2026-12-26 由旧「批间隔」改名改义，用户要求）——同一批内相邻两章的
+        // 上传时间间隔；每一批是一天内的上传安排、下一批向后顺延一天。章间隔体现在 planMs 的计划时刻里
+        // （番茄端定时），本机不再等待。配置记忆在 web-state.json 的 pub_batch / pub_batch_gap
         let batchSize = 0;
         if (body.batch_size !== undefined && body.batch_size !== null && body.batch_size !== "") {
           batchSize = Math.round(Number(body.batch_size));
@@ -903,15 +976,64 @@ const server = http.createServer(async (req, res) => {
           batchGapSec = Math.min(604800, Math.max(0, batchGapSec)); // 上限 7 天，防误填巨大值
         }
         const batchGapMs = Math.round(batchGapSec * 1000);
-        const batchCount = batchSize > 0 ? Math.ceil(items.length / batchSize) : 1;
-        // 定时发布：start_at = 开始时刻「HH:MM」（24 小时制；空 = 不填开始时刻，进入上传即开始）；
-        // 今天未到点 → 等到点再发第一章（复用 gapSleep 分段睡，「⏹ 停止上传」随时能停）；已过点 → 立即开始（不顺延明天）。
+        // plan_times（2026-12-26 加）：前端「批次安排」算好的逐章计划发布时刻（每批章数/章间隔展开，
+        // 只展开第 1 批、可逐章修改；epoch 毫秒数组，一章一个；手改的章优先、其余自动顺延）。
+        // 提供且有效的章直接按它设定时；缺失/非法的章落回老规则自动排程。
+        // 老调用方（不带此字段）行为与以前完全一致
+        let planTimesIn = [];
+        if (Array.isArray(body.plan_times)) {
+          planTimesIn = body.plan_times.map((x) => { const n = Number(x); return Number.isFinite(n) && n > 0 ? n : NaN; });
+        }
+        // 定时发布：start_at = 开始时刻「HH:MM」（24 小时制；空 = 不填开始时刻，从当前时刻起算）；
+        // 今天未到点 → 第一章的计划发布时刻 = 该时刻；已过点 → 立即开始（不顺延明天）。
+        // 注意：定时是「番茄端定时」（timer_status/timer_time，见下方 planMs），不是本机等待。
         // 配置记忆在 web-state.json 的 pub_start_at
         let startAt = "";
         if (body.start_at !== undefined && body.start_at !== null) {
           startAt = String(body.start_at).trim();
           if (startAt && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(startAt)) throw new TomatoApiError(-2, "start_at 必须是 HH:MM（24 小时制时刻）");
         }
+        // 番茄端定时发布（2026-12 改，用户要求「把本机的定时发布改成番茄的定时发布」）：
+        // 配了定时（start_at / 分批）就不再本机干等——开跑前把每章的计划发布时间一次算好
+        // （排程规则与前端 scheduleTimes 完全一致：startAt 等待 / 批内每章 = 上一章+章间隔 /
+        // 下一批首章 = 上一批首章+1 天），提交时给每章带 timer_status=1 + timer_time（秒），由番茄服务器到点自动发布；
+        // 程序可以关掉，任务照样到点发。逆向自官方前端 Publish chunk：timer_time = Math.floor(毫秒/1000)（秒），
+        // 非定时时传 ""（官方草稿/立即发布同此形态）。
+        const timerMode = Boolean(startAt) || batchSize > 0;
+        // 定时最小提前量（2026-12-26 修，原 2 分钟）：番茄官方规则——作家助手 changelog 2021.10（v1.6.5）
+        // 「定时时间限制由此前的"2小时后"调整至"半小时后"」，即定时时刻必须距今 ≥ 30 分钟；不足 → 来不及定时，
+        // 直接立即发布（番茄不接受 past/过近时刻）。多留 1 分钟余量防本机与番茄服务器时钟偏差
+        const TIMER_MIN_LEAD_MS = 31 * 60 * 1000;
+        const planMs = [];
+        if (timerMode) {
+          let t = Date.now();
+          if (startAt) {
+            const [hh, mm] = startAt.split(":").map(Number);
+            const d0 = new Date();
+            d0.setHours(hh, mm, 0, 0);
+            if (d0.getTime() > t) t = d0.getTime(); // 今天未到点 → 从该时刻起算；已过 → 立即
+          }
+          // 自动排程（plan_times 缺失/非法的章用它兜底；2026-12-26 改「一批一天」语义，与前端 scheduleTimes 一致）：
+          // 批起点 = max(上批起点+1 天, 上批起点+每批章数×章间隔)——第二项防上一批排溢出到次日造成时刻倒挂；
+          // 批内各章 = 批起点 + 批内序号×章间隔（batchGapMs）；batchSize=0 = 不分批，老行为 T0+i×上传间隔
+          const DAY_MS = 86400000;
+          const batchCount = batchSize > 0 ? Math.ceil(items.length / batchSize) : 1;
+          const batchStarts = [];
+          for (let b = 0; b < batchCount; b++) {
+            if (b === 0) batchStarts[b] = t;
+            else batchStarts[b] = Math.max(batchStarts[b - 1] + DAY_MS, batchStarts[b - 1] + batchSize * batchGapMs);
+          }
+          const autoPlan = [];
+          for (let i = 0; i < items.length; i++) {
+            if (batchSize > 0) autoPlan.push(batchStarts[Math.floor(i / batchSize)] + (i % batchSize) * batchGapMs);
+            else autoPlan.push(t + i * gapMs);
+          }
+          for (let i = 0; i < items.length; i++) {
+            const given = planTimesIn[i];
+            planMs.push(Number.isFinite(given) ? given : autoPlan[i]); // 手改的章用给定时刻，其余自动排程
+          }
+        }
+        let timerCount = 0; // 实际设了番茄端定时的章数（计划时刻距今 ≥ 31 分钟的）
         // stream=1 → 逐章回推进度（NDJSON，一行一个事件），界面据此实时更新状态与日志窗口；不带 stream 时行为不变（一次性回 results）
         const streaming = Boolean(body.stream);
         const { emit } = createNdjson(res, streaming);
@@ -968,24 +1090,27 @@ const server = http.createServer(async (req, res) => {
         };
         const pushResult = (idx, r) => {
           results.push(r);
-          // at = 这一章的上传时刻（毫秒）：定时发布模式下前端给每章状态/日志行附加「HH:MM:SS」上传时间显示
-          emit({ type: "chap", i: idx, total: items.length, title: r.title, ok: r.ok, updated: r.updated, volume: r.volume, error: r.error, checks: r.checks, at: Date.now() });
+          // at = 这一章的上传时刻（毫秒）：定时发布模式下前端给每章状态/日志行附加「HH:MM:SS」上传时间显示；
+          // timer_ms = 番茄端定时发布的计划时刻（0 = 这章是立即发布，没设定）
+          emit({ type: "chap", i: idx, total: items.length, title: r.title, ok: r.ok, updated: r.updated, volume: r.volume, error: r.error, checks: r.checks, at: Date.now(), timer_ms: r.timer_ms || 0 });
         };
-        emit({ type: "start", total: items.length, gap_ms: gapMs, batch_size: batchSize, batch_gap_ms: batchGapMs, start_at: startAt });
-        if (startAt) {
-          // 开始时刻：今天的 HH:MM 未到 → 等到点再开始（分段睡，停止按钮即时生效）；已过 → 立即开始
-          const [hh, mm] = startAt.split(":").map(Number);
-          const at = new Date();
-          at.setHours(hh, mm, 0, 0);
-          const wait = at.getTime() - Date.now();
-          if (wait > 0) {
-            const mins = Math.ceil(wait / 60000);
-            const dur = mins >= 60 ? (mins % 60 ? `${Math.floor(mins / 60)} 小时 ${mins % 60} 分钟` : `${mins / 60} 小时`) : `${mins} 分钟`;
-            emit({ type: "log", text: `⏱ 定时等待：${startAt} 开始发布（约 ${dur}后，共 ${items.length} 章）` });
-            await gapSleep(wait);
-          } else {
-            emit({ type: "log", text: `⏱ 开始时刻 ${startAt} 今天已过，立即开始` });
-          }
+        emit({ type: "start", total: items.length, gap_ms: gapMs, batch_size: batchSize, batch_gap_ms: batchGapMs, start_at: startAt, timer: timerMode ? 1 : 0 });
+        // 定时任务预检（2026-12-26 加，真实定时任务被番茄以 -2033「章节不允许定时发文」拒绝后排查）：
+        // 多方作者指南称番茄定时发布仅对签约作品开放；官方作品管理页也按书籍列表的 authorize_type
+        // 显示「已签约/未签约」徽章（非 0 = 已签约，逆向自 async-main chunk 的书籍徽章格式化）。
+        // 未签约 → 日志警告但不阻断（规则可能变化；真被拒时 -2033 错误自带提示、任务遇错即停）。
+        // 书查不到 / 字段缺失一律不警告（防误报）；预检失败也不影响发布
+        if (timerMode) {
+          try {
+            const bl = await tomato.apiGet("/api/author/book/book_list/v0", { page_index: 0, page_count: 50 });
+            const blList = Array.isArray(bl) ? bl : bl?.book_list ?? bl?.list ?? [];
+            const bb = blList.find((x) => String(x.book_id ?? x.id) === String(bookId));
+            if (bb && bb.authorize_type !== undefined && bb.authorize_type !== null && !Number(bb.authorize_type)) {
+              const warn = "⚠️ 这本书未签约：番茄定时发布可能仅对签约作品开放（-2033「章节不允许定时发文」多半是这个原因）。任务继续，但定时章可能被拒——可改用立即发布，或先签约";
+              logApp(`[publish] ${warn}`);
+              emit({ type: "log", text: warn });
+            }
+          } catch { /* 预检失败不影响发布 */ }
         }
         // 时刻显示（跨天正常往后走）：当天 → HH:MM:SS；次日 → 「次日 HH:MM」；更晚 → 「M-D HH:MM」
         const fmtClockAt = (ms) => {
@@ -997,21 +1122,14 @@ const server = http.createServer(async (req, res) => {
           if (days === 1) return `次日 ${hm}`;
           return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${hm}`;
         };
-        let batchStartMs = 0; // 上一批第一章的提交时刻（批间隔从它起算；0 = 还没发过任何批）
+        if (timerMode) {
+          // 番茄端定时发布：不再本机等待，直接提交并设定时——这里只报排程概览（首章计划时刻 + 定时的章数）
+          const nTimer = planMs.filter((ms) => ms - Date.now() > TIMER_MIN_LEAD_MS).length;
+          emit({ type: "log", text: `⏱ 定时发布（番茄端）：共 ${items.length} 章，首章计划 ${fmtClockAt(planMs[0])}${startAt ? `（开始时刻 ${startAt}）` : ""}${batchSize > 0 ? `，批次安排 ${Math.ceil(items.length / batchSize)} 批` : ""}，其中 ${nTimer} 章设为番茄定时、到点自动发布${nTimer < items.length ? `，其余 ${items.length - nTimer} 章立即发布` : ""}` });
+        }
         for (let idx = 0; idx < items.length; idx++) {
           if (stopped) break; // 已停止：后续章节不再提交（番茄只能追加，中断后用「继续上传全书」接着发）
-          if (batchSize > 0 && idx % batchSize === 0 && idx > 0) {
-            // 批间隔：等到「上一批第一章提交时刻 + 间隔」到点；上一批超时则立刻开始（不补等）
-            // 等待跨天时（如 23:xx 开始、间隔数小时）日志显示「次日 HH:MM」，时刻正常往后走
-            const wait = batchStartMs + batchGapMs - Date.now();
-            if (wait > 0) {
-              emit({ type: "log", text: `⏱ 定时等待：${fmtClockAt(Date.now() + wait)} 开始第 ${idx / batchSize + 1}/${batchCount} 批（已提交 ${idx} 章）` });
-            }
-            await gapSleep(Math.max(0, wait)); // 分段睡：批间等待期间点停止也能立刻生效
-            if (stopped) break;
-            emit({ type: "log", text: `▶ 开始第 ${idx / batchSize + 1}/${batchCount} 批（定时发布）` });
-          }
-          if (batchSize > 0 && idx % batchSize === 0) batchStartMs = Date.now(); // 本批第一章开始提交 → 记下批间隔的起算点
+          // 番茄端定时发布：本机不再有批间等待——每章的发布时间已按 planMs 排好，提交即设定时（章间隔/批间一天体现在计划时刻里）
           const it = items[idx];
           emit({ type: "chap", i: idx, total: items.length, title: it.title, action: "start" });
           try {
@@ -1099,6 +1217,12 @@ const server = http.createServer(async (req, res) => {
                 break;
               }
             }
+            // 定时发布（番茄端）：planMs[idx] = 这一章的计划发布时间（任务开跑时算好）。
+            // 距今 > TIMER_MIN_LEAD_MS（31 分钟，官方规则「定时须在半小时后」+1 分钟时钟余量）
+            // → timer_status=1 + timer_time（秒，官方前端同此），番茄到点自动发布；
+            // 已到点/太近 → 立即发布（timer_status=0，timer_time="" 与官方立即发布/草稿形态一致）
+            const useTimer = timerMode && planMs[idx] - Date.now() > TIMER_MIN_LEAD_MS;
+            if (useTimer) timerCount++;
             const data = await tomato.apiPost("/api/author/publish_article/v0/", {
               item_id: itemId,
               book_id: bookId,
@@ -1106,8 +1230,8 @@ const server = http.createServer(async (req, res) => {
               title: String(it.title || "").trim(),
               volume_id: volumeId,
               volume_name: volumeName,
-              timer_status: 0,
-              timer_time: 0,
+              timer_status: useTimer ? 1 : 0,
+              timer_time: useTimer ? Math.floor(planMs[idx] / 1000) : "",
               publish_status: 1,
               need_pay: 0,
               use_ai: useAi,
@@ -1118,14 +1242,21 @@ const server = http.createServer(async (req, res) => {
               chapter_ad_types: "",
             });
             logApp(`[publish] ${updated ? "更新" : "新建"}《${String(it.title || "").trim()}》卷=${volumeName || volumeId} item_id=${itemId}`);
-            pushResult(idx, { title: it.title, ok: true, itemId, updated, volume: volumeName, volumeId, checks, data });
+            pushResult(idx, { title: it.title, ok: true, itemId, updated, volume: volumeName, volumeId, checks, data, timer_ms: useTimer ? planMs[idx] : 0 });
           } catch (e) {
             pushResult(idx, { title: it.title, ok: false, error: e.message, code: e.code });
             break; // 遇错即停，避免半截状态
           }
           if (idx < items.length - 1) await gapSleep(gapMs); // 章间隔：界面配置的秒数（默认 1 秒），别把番茄提交打得太密；末章不等待；分段睡，点停止能立刻生效
         }
-        if (stopped) logApp(`[publish] 已停止上传：提交到 ${results.length}/${items.length} 章（客户端断开）`);
+        if (stopped) {
+          logApp(`[publish] 已停止上传：提交到 ${results.length}/${items.length} 章（客户端断开）`);
+          // 番茄端定时发布：停止只拦「还没提交」的章——已经设了定时的章番茄照样到点发，要取消得去番茄后台
+          if (timerMode) emit({ type: "log", text: "⚠️ 已设番茄端定时的章节仍会到点自动发布（停止只拦未提交的章）；要取消用本组「⏮ 撤销全书定时」，改时间去番茄作者后台" });
+        } else if (timerMode && results.length) {
+          // 提交完成：所有章都已交给番茄——计划时刻在后的已设定时，到点自动发布，本程序可以关了
+          emit({ type: "log", text: `⏱ 提交完成：共 ${results.length} 章已交给番茄，其中 ${timerCount} 章已设定时（到点自动发布，程序可以关闭；要取消用「⏮ 撤销全书定时」）` });
+        }
         if (streaming) {
           emit({ type: "done", results, stopped });
           res.end();

@@ -311,7 +311,17 @@ function listFlatChapters(bookDir) {
       if (!Number.isNaN(n)) { num = n; title = m[2].trim(); }
     }
     let content = readNovelText(path.join(bookDir, name));
-    content = content.replace(/^#\s.*\n/, "").replace(/^\n+|\n+$/g, ""); // 去首部 H1
+    // 正文里有章节标题行（开头「第一章 初入江湖」等）→ 用它代替文件名给的标题，
+    // 并把标题行从正文去掉、只保留正文（2026-12 用户要求；单文档拆章同此规则）
+    const ct = splitLeadingChapterTitle(content);
+    if (ct) {
+      if (ct.title) title = ct.title;
+      if (num === null && ct.num !== null) num = ct.num;
+      content = ct.content;
+    } else {
+      content = content.replace(/^#\s.*\n/, ""); // 去首部 H1（不是章节标题时，沿用老行为）
+    }
+    content = content.replace(/^\n+|\n+$/g, "");
     // 文件名给不全序号/标题 → 看正文首行（如「第一章 初入江湖」）
     if (num === null || !title) {
       const cm = firstMeaningfulLine(content).match(DI_TITLE_RE);
@@ -619,6 +629,32 @@ function docHeading(line, standalone = false) {
   return null;
 }
 
+// 单独章节文件（平铺一文件一章 / 嵌套「第NN章-标题/」）的正文标题行（2026-12 用户要求）：
+// 文件开头若有章节标题行（「第一章 初入江湖」「# 第一章 初入江湖」「楔子」等，docHeading 全套规则，
+// 连写标题按独立成行认），就用它当章节标题（代替文件名/目录名给的标题），并把这一行从正文去掉、只保留正文。
+// 只看开头的少数几行：正文中间出现的「第N章」不算；不是章节标题的 md 一级标题（书名之类）跳过继续找
+// （找标题时它一并被去掉；全程没找到章节标题时返回 null，由调用方按老行为只剥一个首部 H1）。
+// 标题行后没有正文 → 不拆（拆了成空章）。返回 { num, title, content } 或 null。
+function splitLeadingChapterTitle(content) {
+  const lines = String(content ?? "").split("\n");
+  let i = 0;
+  for (;;) {
+    while (i < lines.length && (!lines[i].trim() || /^\s*[-*—_=]{3,}\s*$/.test(lines[i]))) i++; // 空行/分隔线
+    if (i >= lines.length) return null;
+    const h = docHeading(lines[i], true); // 文件开头的行一律算「独立成行」（连写标题规则）
+    if (h && h.kind === "chap") {
+      const rest = lines.slice(i + 1).join("\n").replace(/^\n+|\n+$/g, "");
+      if (!rest.trim()) return null;
+      return { num: h.num, title: String(h.title ?? "").trim(), content: rest };
+    }
+    if (/^#\s/.test(lines[i])) {
+      i++;
+      continue; // 非章节标题的一级标题（书名等）→ 跳过去继续找
+    }
+    return null;
+  }
+}
+
 // 整本一个文件 → 章节列表。文档里的「第N卷」标记决定其后章节属于哪一卷，
 // 卷名优先用同目录 卷.md 声明的名字；章号缺失时按出现顺序在该卷内续号
 function listSingleDocChapters(file) {
@@ -738,7 +774,7 @@ function listBookChapters(bookDir) {
       const m = ent.name.match(CHAPTER_DIR_RE);
       if (m) {
         const num = Number(m[1]);
-        const title = m[2];
+        let title = m[2]; // 正文里有章节标题行时会被内容标题代替（见下）
         const folder = path.join(dir, ent.name);
         const files = fs.readdirSync(folder).filter((f) => NOVEL_FILE_RE.test(f));
         // 正文文件名候选：md/txt/docx 都认（同名多种扩展并存时 md 优先，沿用历史约定）
@@ -760,7 +796,16 @@ function listBookChapters(bookDir) {
           continue; // 没有正文文件的章节目录，跳过
         }
         let content = readNovelText(path.join(folder, file));
-        content = content.replace(/^#\s.*\n/, "").replace(/^\n+|\n+$/g, ""); // 去首部 H1
+        // 正文里有章节标题行 → 用它代替目录名给的标题，并把标题行去掉、只保留正文
+        // （与平铺同规则；章号仍以目录名为准——目录序号决定全书顺序）
+        const ct = splitLeadingChapterTitle(content);
+        if (ct) {
+          if (ct.title) title = stripChapterPrefix(ct.title);
+          content = ct.content;
+        } else {
+          content = content.replace(/^#\s.*\n/, ""); // 去首部 H1（不是章节标题时，沿用老行为）
+        }
+        content = content.replace(/^\n+|\n+$/g, "");
         found.push({
           num,
           title,

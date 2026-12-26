@@ -1,0 +1,5 @@
+# ⑤ 使用说明 tab
+
+> 从 AGENTS.md 拆出的功能点材料（2026-12-26）。AGENTS.md 只保留功能引用索引；改本功能先读这里，改完同步更新本文档。
+
+- **⑤ 使用说明 tab**（2026-12-26 加，仅番茄版；用户要求「把使用说明放到代码中，保证单独运行 app 时可以显示出来」）：`#tabs` 第 5 个按钮 `📖 使用说明`（`data-tab=5`）+ `#card-5`（`showTab` 卡片循环改 1..5）承载 `#guide-body.guide`——**服务端 marked 渲染 `使用说明.md` 回 HTML**（`GET /api/guide` → `{html}`），前端 `loadGuide()` 首次打开懒加载（`guideLoaded` 缓存、失败再点 tab 重试），`.guide` CSS 按暗色主题适配（标题/表格/代码块/引用）。**md 取值文件优先 + 代码内嵌兜底**：运行时 `fs.readFileSync(path.join(__dirname(), "使用说明.md"))`（开发版改 md 即时生效；打包版读 asar 内副本——`build.files` 已含 `使用说明.md`），缺失回落 `GUIDE_MD`（`guide-md.mjs`——`scripts/sync-guide.mjs` 从 使用说明.md 生成的**生成文件勿手改**：模板字符串转义反斜杠/反引号/`${`；`npm run sync:guide` 重新生成、`--check` 校验过期），`guide-md.mjs` 也在 `build.files`——**保证单独运行 app（asar 异常/文件缺失）使用说明 tab 仍能显示**。`marked` 是生产依赖（进 asar 的 node_modules）。**坑：Node ESM 的 `import ... with { type: "text" }` 不认 `.md` 扩展名**（`ERR_UNKNOWN_FILE_EXTENSION`——import attributes 那招只有 bun 编译期内嵌行，`build/entry.mjs` 的 `with { type: "text" }` 是 bun 专用），所以代码内嵌走生成的 `guide-md.mjs` 模块而非 import attributes。验证：开发版 `curl /api/guide` + 打包版单独跑 `curl /api/guide`（asar 文件优先路径）+ `node --input-type=module` 导入 guide-md.mjs 验内容与 marked 解析 + publish 自检回归。

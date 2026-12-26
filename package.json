@@ -1,6 +1,6 @@
 {
   "name": "tomato-writer-web",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
@@ -34,9 +34,11 @@
     "build:app:qimao:mac:local": "electron-builder --config qimao/builder.json --mac zip --arm64 --publish never",
     "build:app:qimao:mac:legacy": "electron-builder --config qimao/builder.json --mac dmg --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='qimao-writer-app-${version}-x64-macos10.15.dmg' --publish never",
     "build:app:qimao:mac:legacy:local": "electron-builder --config qimao/builder.json --mac zip --x64 --config.electronVersion=32.3.3 --config.mac.artifactName='qimao-writer-app-${version}-x64-macos10.15.zip' --publish never",
-    "build:cache:warm": "node scripts/warm-build-cache.mjs"
+    "build:cache:warm": "node scripts/warm-build-cache.mjs",
+    "sync:guide": "node scripts/sync-guide.mjs"
   },
   "dependencies": {
+    "marked": "^18.4.4",
     "puppeteer-core": "^24.0.0"
   },
   "devDependencies": {
@@ -55,7 +57,9 @@
       "electron/**",
       "platforms/**",
       "build/icon.png",
-      "package.json"
+      "guide-md.mjs",
+      "package.json",
+      "使用说明.md"
     ],
     "asar": true,
     "win": {
